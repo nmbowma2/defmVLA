@@ -5,11 +5,13 @@ Set DUO_URDF to use another file.
 """
 import os
 import xml.etree.ElementTree as ET
+from functools import lru_cache
 
 import numpy as np
 
 ROBOT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "robot")
 DROID_HOME = (0, -0.628, 0, -2.513, 0, 1.885, 0.785)
+AXES = {"x": (1.0, 0, 0), "y": (0, 1.0, 0), "z": (0, 0, 1.0)}
 
 
 def urdf_path(variant="actual"):
@@ -23,47 +25,60 @@ def rpy_to_R(r, p, y):
                      [-sp, cp * sr, cp * cr]])
 
 
-def T_of(xyz, rpy):
-    T = np.eye(4)
-    T[:3, :3] = rpy_to_R(*rpy)
-    T[:3, 3] = xyz
-    return T
+def _vec(el, attr):
+    v = el.get(attr) if el is not None else None
+    return [float(x) for x in v.split()] if v else [0.0, 0.0, 0.0]
 
 
-def rot_axis(axis, q):
-    a = np.asarray(axis, float)
-    a = a / np.linalg.norm(a)
-    K = np.array([[0, -a[2], a[1]], [a[2], 0, -a[0]], [-a[1], a[0], 0]])
-    T = np.eye(4)
-    T[:3, :3] = np.eye(3) + np.sin(q) * K + (1 - np.cos(q)) * K @ K
-    return T
+@lru_cache(maxsize=None)
+def _joints_by_child(urdf):
+    """child link -> (name, type, parent link, 4x4 origin, axis, limit): the URDF is parsed once per file."""
+    out = {}
+    for j in ET.parse(urdf).getroot().findall("joint"):
+        o, ax, lim = j.find("origin"), j.find("axis"), j.find("limit")
+        T = np.eye(4)
+        T[:3, :3], T[:3, 3] = rpy_to_R(*_vec(o, "rpy")), _vec(o, "xyz")
+        out[j.find("child").get("link")] = (j.get("name"), j.get("type"), j.find("parent").get("link"), T,
+                                            np.array(_vec(ax, "xyz")) if ax is not None else None,
+                                            (float(lim.get("lower")), float(lim.get("upper"))) if lim is not None else None)
+    return out
 
 
 class Chain:
-    """Forward kinematics from `root` to `tip_link` over the revolute joints whose name starts with arm_prefix."""
+    """Forward kinematics from `root` to `tip_link` over the revolute joints whose name starts with arm_prefix.
+    Fixed transforms between moving joints are pre-multiplied once, so fk() is one small product per arm joint."""
 
     def __init__(self, tip_link, urdf=None, root="rail_link", arm_prefix="left_fr3_joint", variant="actual"):
-        r = ET.parse(urdf or urdf_path(variant)).getroot()
-        by_child = {j.find("child").get("link"): j for j in r.findall("joint")}
+        by_child = _joints_by_child(urdf or urdf_path(variant))
         seq, link = [], tip_link
         while link != root:
-            j = by_child[link]
-            seq.append(j)
-            link = j.find("parent").get("link")
-        self.seq = seq[::-1]
-        self.arm = [j for j in self.seq if j.get("name").startswith(arm_prefix) and j.get("type") == "revolute"]
-        self.lim = np.array([[float(j.find("limit").get("lower")), float(j.find("limit").get("upper"))] for j in self.arm])
+            seq.append(by_child[link])
+            link = seq[-1][2]
+        # fk(q) = base @ prod_i (I + sin(q_i) K_i + (1 - cos(q_i)) K_i^2) @ F_i   (Rodrigues; F_i = the static origins
+        # up to the next arm joint, folded together once here, so the terms K_i @ F_i, K_i^2 @ F_i are precomputed)
+        fixed, Ks, lim, T = [], [], [], np.eye(4)
+        for name, typ, _, origin, axis, limit in reversed(seq):
+            T = T @ origin
+            if typ == "revolute" and name.startswith(arm_prefix):
+                a = axis / np.linalg.norm(axis)
+                K = np.zeros((4, 4))
+                K[:3, :3] = [[0, -a[2], a[1]], [a[2], 0, -a[0]], [-a[1], a[0], 0]]
+                fixed.append(T)
+                Ks.append(K)
+                lim.append(limit)
+                T = np.eye(4)
+        self.tail = T                                   # static transform after the last arm joint
+        self.lim = np.array(lim, float).reshape(-1, 2)
+        K, F = np.array(Ks).reshape(-1, 4, 4), np.array(fixed[1:] + [T]).reshape(-1, 4, 4)
+        self._base = fixed[0] if fixed else T
+        self._F, self._KF, self._K2F = F[: len(Ks)], K @ F[: len(Ks)], K @ K @ F[: len(Ks)]
 
     def fk(self, q):
-        T, qi = np.eye(4), 0
-        for j in self.seq:
-            o = j.find("origin")
-            xyz = [float(v) for v in o.get("xyz").split()] if o is not None and o.get("xyz") else [0, 0, 0]
-            rpy = [float(v) for v in o.get("rpy").split()] if o is not None and o.get("rpy") else [0, 0, 0]
-            T = T @ T_of(xyz, rpy)
-            if j in self.arm:
-                T = T @ rot_axis([float(v) for v in j.find("axis").get("xyz").split()], q[qi])
-                qi += 1
+        q = np.asarray(q, float)[: len(self._F)]
+        s, c = np.sin(q)[:, None, None], (1 - np.cos(q))[:, None, None]
+        T = self._base
+        for M in self._F + s * self._KF + c * self._K2F:      # (I + sK + (1-c)K^2) @ F, all joints in one op
+            T = T @ M
         return T
 
 
@@ -76,6 +91,13 @@ class Arm:
         self.tcp = Chain(f"{side}_fr3_hand_tcp", urdf=urdf, arm_prefix=pre, variant=variant)
         self.hand = Chain(f"{side}_fr3_hand", urdf=urdf, arm_prefix=pre, variant=variant)
         self.lim = self.tcp.lim
+        # hand -> TCP is a fixed joint, so one hand FK gives both frames
+        self._hand_tcp = np.linalg.inv(self.hand.tail) @ self.tcp.tail
+
+    def frames(self, q):
+        """(TCP pose, finger closing axis) from one FK pass."""
+        H = self.hand.fk(q)
+        return H @ self._hand_tcp, H[:3, 1]
 
     def tcp_pos(self, q):
         return self.tcp.fk(q)[:3, 3]
@@ -93,28 +115,27 @@ class Arm:
         from scipy.optimize import least_squares
 
         q0 = np.array(DROID_HOME if q0 is None else q0, float)
-        axes = {"x": [1.0, 0, 0], "y": [0, 1.0, 0], "z": [0, 0, 1.0]}
-        want = np.array(axes[close_along] if isinstance(close_along, str) else close_along, float)
+        want = np.array(AXES[close_along] if isinstance(close_along, str) else close_along, float)
         want /= np.linalg.norm(want)
         app = np.array(approach, float) / np.linalg.norm(approach)
+        pos = np.asarray(pos, float)
 
         def res(q):
-            T = self.tcp.fk(q)
-            e_pos = (T[:3, 3] - pos) * 20
-            e_dir = (T[:3, 2] - app) * 5
-            c = self.close_axis(q)
-            e_close = (1.0 - abs(float(np.dot(c, want)))) * 5      # 0 when the closing axis is +-want
-            return np.concatenate([e_pos, e_dir, [e_close], (q - q0) * 0.02])
+            T, c = self.frames(q)
+            return np.concatenate([(T[:3, 3] - pos) * 20, (T[:3, 2] - app) * 5,
+                                   [(1.0 - abs(float(c @ want))) * 5],          # 0 when the closing axis is +-want
+                                   (q - q0) * 0.02])
 
         best = None
         rng = np.random.default_rng(seed)
+        bounds = (self.lim[:, 0], self.lim[:, 1])
         lo, hi = self.lim[:, 0] + 0.05, self.lim[:, 1] - 0.05
         for k in range(restarts):
-            s = np.clip(q0, lo, hi) if k == 0 else np.clip(q0 + rng.normal(0, 0.6, 7), lo, hi)
-            r = least_squares(res, s, bounds=(self.lim[:, 0], self.lim[:, 1]))
+            s = np.clip(q0 if k == 0 else q0 + rng.normal(0, 0.6, 7), lo, hi)
+            r = least_squares(res, s, bounds=bounds)
             if best is None or r.cost < best.cost:
                 best = r
             if best.cost < 1e-8:
                 break
-        q = best.x
-        return q, float(np.linalg.norm(self.tcp_pos(q) - pos)), float(1 - abs(np.dot(self.close_axis(q), want)))
+        T, c = self.frames(best.x)
+        return best.x, float(np.linalg.norm(T[:3, 3] - pos)), float(1 - abs(c @ want))

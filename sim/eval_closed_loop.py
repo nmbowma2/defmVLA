@@ -11,8 +11,6 @@ chunks of the server's n_action_steps, one action per 1/fps step.
 import argparse
 import json
 import os
-import sys
-import time
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--port", type=int, default=6040)
@@ -33,13 +31,9 @@ ap.add_argument("--replan", type=int, default=0, help="execute only the first N 
 ap.add_argument("--out", default=None, help="write the per-episode results + summary as JSON")
 a = ap.parse_args()
 
-from isaacsim import SimulationApp
+from runner import policy_task, run_policy, start_app
 
-_g = os.environ.get("DUO_GPU")   # pin Isaac (renderer + physics) to one GPU: DUO_GPU=1
-GPU = {"active_gpu": int(_g), "physics_gpu": int(_g), "multi_gpu": False} if _g else {}
-
-app = SimulationApp({**GPU, "headless": True, "width": 1280, "height": 720})
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+app = start_app()
 import numpy as np
 from defmvla.client import PolicyClient
 from duo_env import DuoSim
@@ -60,33 +54,21 @@ for ep in range(a.episodes):
     seed = a.seed0 + ep
     s = sim.reset(seed, arm=None if a.arm == "random" else a.arm)
     pc.reset(seed=seed)
-    t, ok, t_ok, lat = 0, False, None, []
-    while t < a.max_steps and not ok:
-        rgb, dep = sim.images()
-        acts = pc.act(images={c: rgb[c] for c in info["cameras"]}, depth={c: dep[c] for c in info["depth_cameras"]},
-                      state=sim.state(), task=f"{s['arm']} arm: {a.task}" if info.get("arm_prompt") else a.task)
-        lat.append(pc.latency_s)
-        for act in acts[:n_exec]:
-            sim.step(act)
-            t += 1
-            if sim.success():
-                ok, t_ok = True, t
-                break
-            if t >= a.max_steps:
-                break
-    r = dict(seed=seed, arm=s["arm"], success=ok, steps=t, success_step=t_ok, **sim.outcome(),
-             mean_latency_s=round(float(np.mean(lat)), 3))
+    o = run_policy(sim, pc, info, policy_task(info, s["arm"], a.task), n_exec, a.max_steps)
+    r = dict(seed=seed, arm=s["arm"], success=o["success"], steps=o["steps"], success_step=o["success_step"], **sim.outcome(),
+             mean_latency_s=round(float(np.mean(o["latencies"])), 3))
     results.append(r)
     print("EPISODE", json.dumps(r), flush=True)
 
-n = len(results)
-summary = dict(scenario=a.scenario, task=a.task, condition=a.condition, variant=a.variant, episodes=n, seed0=a.seed0, successes=sum(r["success"] for r in results),
-               success_rate=round(sum(r["success"] for r in results) / max(n, 1), 3),
+n, wins = len(results), sum(r["success"] for r in results)
+summary = dict(scenario=a.scenario, task=a.task, condition=a.condition, variant=a.variant, episodes=n, seed0=a.seed0, successes=wins,
+               success_rate=round(wins / max(n, 1), 3),
                by_arm={arm: f"{sum(r['success'] for r in results if r['arm'] == arm)}/{sum(r['arm'] == arm for r in results)}"
                        for arm in ("left", "right")},
                square=a.square, cameras_yaml=a.cameras_yaml, n_exec=n_exec, checkpoint=info.get("checkpoint"), use_depth=info.get("use_depth"), step=info.get("step"))
 print("SUMMARY", json.dumps(summary), flush=True)
 if a.out:
     os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    json.dump(dict(summary=summary, episodes=results), open(a.out, "w"), indent=1)
+    with open(a.out, "w") as fh:
+        json.dump(dict(summary=summary, episodes=results), fh, indent=1)
 app.close()

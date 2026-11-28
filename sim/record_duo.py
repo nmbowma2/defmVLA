@@ -15,7 +15,6 @@ The scripted demonstrator moves one arm (left or right, by seed) and parks the o
 import argparse
 import json
 import os
-import sys
 import time
 
 ap = argparse.ArgumentParser()
@@ -36,13 +35,9 @@ ap.add_argument("--close-along", default="x", choices=["x", "y"])
 ap.add_argument("--preview", default=None, help="directory for RGB + depth previews of the first attempt")
 a = ap.parse_args()
 
-from isaacsim import SimulationApp
+from runner import start_app
 
-_g = os.environ.get("DUO_GPU")   # pin Isaac (renderer + physics) to one GPU: DUO_GPU=1
-GPU = {"active_gpu": int(_g), "physics_gpu": int(_g), "multi_gpu": False} if _g else {}
-
-app = SimulationApp({**GPU, "headless": True, "width": 1280, "height": 720})
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+app = start_app()
 import numpy as np
 from defmvla.episodes import EpisodeWriter
 from demonstrator import Demonstrator, DrawerDemonstrator

@@ -6,20 +6,15 @@ Run once per machine: the generated USD stores absolute mesh paths, which is why
   actual  = arms mounted tilted +-45 deg about x (the real rig)     upright = arms not tilted
 """
 import argparse
-import os
-import sys
 from pathlib import Path
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--variants", nargs="+", default=["actual", "upright"], choices=["actual", "upright"])
 a = ap.parse_args()
 
-from isaacsim import SimulationApp
+from runner import start_app
 
-_g = os.environ.get("DUO_GPU")   # pin Isaac (renderer + physics) to one GPU: DUO_GPU=1
-GPU = {"active_gpu": int(_g), "physics_gpu": int(_g), "multi_gpu": False} if _g else {}
-
-app = SimulationApp({**GPU, "headless": True})
+app = start_app(None, None)
 from isaacsim.asset.importer.urdf import URDFImporter, URDFImporterConfig
 
 ROBOT = Path(__file__).resolve().parent / "robot"
