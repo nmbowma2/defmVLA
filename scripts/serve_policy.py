@@ -3,7 +3,7 @@
 
   python scripts/serve_policy.py --checkpoint runs/rgbd_normal/checkpoint_005000_deploy --port 6040
   ... --host 0.0.0.0        # accept connections from another machine (e.g. serve on the GPU box)
-  ... --depth-off            # ablation: an RGB-D checkpoint with its depth residual switched off (as in eval_offline)
+  ... --depth-off            # ablation: an RGB-D checkpoint with its depth tokens left out (as in eval_offline)
   ... --self-test DIR       # one forward pass on frame 0 of an episode directory, print the chunk, exit
 
 Protocol (multiprocessing.connection, one request -> one reply; client: defmvla.client.PolicyClient):
@@ -42,7 +42,7 @@ class Runner:
         if depth_off:
             if not self.policy.config.use_depth:
                 raise SystemExit("--depth-off needs an RGB-D checkpoint")
-            self.policy.config.use_depth = False  # the weights stay loaded, the residual is never added
+            self.policy.config.use_depth = False  # the weights stay loaded, no depth token enters the prefix
         self.pre, self.post = load_processors(checkpoint, self.policy.config, device)
         self.amp = precision == "bf16" and device.startswith("cuda")
         self.info = {**self.contract, "checkpoint": os.path.abspath(checkpoint), "device": device,
@@ -100,7 +100,7 @@ def main():
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--precision", choices=("bf16", "fp32"), default="bf16")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--depth-off", action="store_true", help="switch the depth residual of an RGB-D checkpoint off")
+    ap.add_argument("--depth-off", action="store_true", help="leave out the depth tokens of an RGB-D checkpoint")
     ap.add_argument("--self-test", default=None, metavar="EPISODE_DIR")
     a = ap.parse_args()
 

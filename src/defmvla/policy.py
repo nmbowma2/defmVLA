@@ -1,24 +1,34 @@
-"""SmolVLA with DeFM depth fused into the RGB image tokens (lerobot 0.6.1).
+"""SmolVLA with separate DeFM depth tokens and a custom attention mask (lerobot 0.6.1).
 
 What changes relative to stock SmolVLA
 --------------------------------------
-Stock:   image -> SigLIP -> connector -> 64 tokens x 960  -> [img tokens | language | state] -> VLM -> expert
-Here:    the same, plus for every camera listed in `depth_map`:
-             depth -> frozen DeFM -> DepthFusion -> 64 x 960 residual, ADDED to that camera's 64 image tokens
-         (scaled by sqrt(dim) like the image tokens, so it is equivalent to adding at the connector output).
+Stock:   [image tokens | language | state] -> VLM -> action expert
+Here:    [image tokens | DEPTH tokens | language | state]: for every camera in `depth_map`
+             depth -> frozen DeFM -> DepthProjector -> 64 tokens, at the size (RMS) of that camera's RGB tokens.
+Nothing is added to the RGB tokens: no fusion, no gate.
 
-Nothing else in the prefix changes: same number of tokens, same attention masks, same position ids.
-The hook is a wrapper around `VLAFlowMatching.embed_prefix`: SmolVLA's own `embed_prefix`, `forward` and
-`sample_actions` run unmodified (no copied upstream code to drift), and the residual is added to the finished
-prefix embeddings.
+Who reads whom (rows = the token that attends; x = allowed). `depth_readers` sets the depth column, `depth_reads` the
+depth row:
+                RGB   depth  language  state  action
+    RGB          x      x       x
+    depth        x      x
+    language     x              x
+    state        x              x        x
+    action       x      x       x        x      x      (action -> action / state as in stock SmolVLA)
+Depth that is invalid or dropped is masked out of every column, so it cannot influence anything.
+
+Each depth token takes the position id of its RGB token (same camera, same image region) and all other tokens keep the
+positions they have without depth. With every depth token masked the policy is therefore the RGB policy.
+
+SmolVLA's own code runs unmodified: `embed_prefix` is wrapped to insert the tokens, the transformer's `forward` is wrapped to
+edit the attention mask and the position ids it receives. Training and inference both go through these two wrappers.
 
 Trainable / frozen
 ------------------
-frozen:     SigLIP, DeFM, the early VLM text layers (and, unless switched on, everything else of the VLM)
-trainable:  DepthFusion (MLP + gate), the action expert (LoRA adapters or all of it), optionally the small
-            state / action / time projections, optionally the connector (image projector, all of it) and LoRA
-            adapters on the attention of the last `vlm_lora_layers` VLM text layers
-With the gate at its initial 0 the policy is numerically the RGB policy.
+frozen:     SigLIP, DeFM, the VLM's own text weights
+trainable:  DepthProjector, the action expert (LoRA adapters or all of it), optionally the small state / action / time
+            projections, the connector (image projector, all of it) and LoRA adapters on the attention of the last
+            `vlm_lora_layers` VLM text layers
 """
 
 from __future__ import annotations
@@ -36,8 +46,10 @@ from lerobot.configs import PreTrainedConfig
 from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig
 from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
 
-from .fusion import DeFMEncoder, DepthFusion, resize_depth_like_rgb, resize_rgb_antialias
+from .fusion import DeFMEncoder, DepthProjector, match_rms, resize_depth_like_rgb, resize_rgb_antialias
 
+READERS = ("rgb", "language", "state", "action")  # may read depth (depth_readers)
+DEPTH_SOURCES = ("rgb", "depth", "language")  # depth may read (depth_reads)
 log = logging.getLogger(__name__)
 
 HEADS = ("state_proj", "action_in_proj", "action_out_proj", "action_time_mlp_in", "action_time_mlp_out")
@@ -59,13 +71,17 @@ class DepthSmolVLAConfig(SmolVLAConfig):
     depth_pool: str = "unshuffle"  # "unshuffle" | "avg"
     depth_hidden: int = 1024
     depth_max_m: float = 0.0  # > 0: clamp depth to this range before DeFM (keeps DeFM's per-image channel stable)
-    depth_dropout: float = 0.25  # training: drop the whole depth residual of a sample with this probability
+    # Which groups of tokens may attend to depth tokens (depth always reads depth, RGB and language).
+    depth_readers: list[str] = field(default_factory=lambda: ["rgb", "action"])
+    # Which groups depth tokens may attend to. Not language: depth stays a pure geometry stream (RGB + depth only).
+    depth_reads: list[str] = field(default_factory=lambda: ["rgb", "depth"])
+    depth_dropout: float = 0.25  # training: mask all depth tokens of a sample with this probability
     depth_noise_m: float = 0.0  # training: Gaussian noise (std, metres) on valid depth pixels
 
     # Full-resolution pipeline (off = the behaviour of earlier checkpoints, which keep working unchanged):
     # depth outside [near, far] metres becomes 0 = invalid, per depth key, e.g. {"observation.depth.left_wrist": [0.07, 0.5]}
     depth_range_m: dict[str, list[float]] = field(default_factory=dict)
-    depth_mask_invalid: bool = False  # DeFM scales over valid pixels only; tokens without any valid pixel get no residual
+    depth_mask_invalid: bool = False  # DeFM scales over valid pixels only; depth tokens without any valid pixel are masked
     # Resize the stored frame once per encoder: RGB antialiased to SigLIP's size, depth straight to DeFM's size.
     native_resize: bool = False
 
@@ -81,7 +97,7 @@ class DepthSmolVLAConfig(SmolVLAConfig):
     expert_float32: bool = True
 
     # --- LoRA on the VLM backbone: attention of the last `vlm_lora_layers` text layers (0 = no adapters) ---
-    # The depth residual joins after SigLIP and the connector, so only the text layers process fused tokens.
+    # Depth tokens join after SigLIP and the connector, so only the text layers process them.
     vlm_lora_r: int = 0
     vlm_lora_alpha: int = 32
     vlm_lora_dropout: float = 0.0
@@ -101,8 +117,27 @@ class DepthSmolVLAConfig(SmolVLAConfig):
                 raise ValueError(f"depth_range_m[{k!r}] must be [near, far] in metres, got {r}")
         if self.depth_pool not in ("unshuffle", "avg"):
             raise ValueError(f"depth_pool must be 'unshuffle' or 'avg', got {self.depth_pool!r}")
+        bad = set(self.depth_readers) - set(READERS)
+        if bad:
+            raise ValueError(f"depth_readers may contain {READERS}, got {sorted(bad)}")
+        bad = set(self.depth_reads) - set(DEPTH_SOURCES)
+        if bad or not self.depth_reads:
+            raise ValueError(f"depth_reads must be a non-empty subset of {DEPTH_SOURCES}, got {self.depth_reads}")
         if not 0.0 <= self.depth_dropout < 1.0:
             raise ValueError("depth_dropout must be in [0, 1)")
+
+
+def sdpa_attention(mask, batch_size, head_dim, q, k, v):
+    """Same result as SmolVLA's `eager_attention_forward` (checked in the tests), but it does not keep the attention matrices
+    for the backward pass: with the longer depth prefix those no longer fit a 24 GB GPU at batch 32."""
+    groups = q.shape[2] // k.shape[2]
+    q = q.float().transpose(1, 2)
+    k = k.float().repeat_interleave(groups, dim=2).transpose(1, 2)
+    v = v.repeat_interleave(groups, dim=2).transpose(1, 2)
+    mask = mask | ~mask.any(-1, keepdim=True)  # rows of masked tokens see nothing: avoid 0 / 0, nobody reads their output
+    with torch.autocast(device_type=q.device.type, enabled=False):
+        out = F.scaled_dot_product_attention(q, k, v.float(), attn_mask=mask[:, None], scale=head_dim**-0.5)
+    return out.to(v.dtype).transpose(1, 2).reshape(batch_size, -1, q.shape[1] * head_dim)
 
 
 class DepthSmolVLAPolicy(SmolVLAPolicy):
@@ -112,9 +147,9 @@ class DepthSmolVLAPolicy(SmolVLAPolicy):
     def __init__(self, config: DepthSmolVLAConfig, **kwargs):
         super().__init__(config, **kwargs)
         m = self.model
-        m._depth_res = None  # per-forward list of residuals, aligned with the image list
-        m._depth_i = 0
-        m._depth_ratio = None
+        m._depth_tok = None  # per-forward list of (tokens, valid), aligned with the image list
+        m._layout = None  # where the token groups sit in the current prefix, set by embed_prefix
+        m._probe = None  # dict: collect attention statistics (see attention_to_depth)
         if config.use_depth:
             unknown = set(config.depth_map) - set(config.image_features)
             if not config.depth_map or unknown:
@@ -122,10 +157,10 @@ class DepthSmolVLAPolicy(SmolVLAPolicy):
                                  f"{sorted(unknown)}, image features {list(config.image_features)}")
             m.depth_encoder = DeFMEncoder(config.defm_variant, config.defm_pretrained, config.defm_weights_path,
                                           config.defm_input_size)
-            m.depth_fusion = DepthFusion(m.depth_encoder.out_channels, m.depth_encoder.grid,
+            m.depth_projector = DepthProjector(m.depth_encoder.out_channels, m.depth_encoder.grid,
                                          self.image_token_grid(), m.vlm_with_expert.config.text_config.hidden_size,
                                          hidden=config.depth_hidden, pool=config.depth_pool)
-            self._install_prefix_hook()
+            self._install_hooks()
         if config.expert_float32:
             self.expert.float()
         if config.vlm_float32:
@@ -159,64 +194,121 @@ class DepthSmolVLAPolicy(SmolVLAPolicy):
             side = vcfg.vision_config.image_size
         else:
             if size[0] != size[1]:
-                raise ValueError(f"depth fusion needs a square SmolVLA input, got resize_imgs_with_padding={size}")
+                raise ValueError(f"depth tokens need a square SmolVLA input, got resize_imgs_with_padding={size}")
             side = size[0]
         patches = side // vcfg.vision_config.patch_size
         if patches % vcfg.scale_factor:
             raise ValueError(f"{patches} patches per side is not divisible by the connector scale {vcfg.scale_factor}")
         return patches // vcfg.scale_factor
 
-    def _install_prefix_hook(self):
-        """Wrap SmolVLA's `embed_prefix`: it runs unmodified, then each depth residual is added to the block of
-        image tokens of its camera inside the finished prefix. Layout of the prefix (stock):
-            [ image 0 | image 1 | ... | language | state ]     each image = (2 special) + n tokens + (1 special)
-        The special tokens only exist with `add_image_special_tokens`.
-
-        Stock scales image tokens by sqrt(dim) before concatenating, so the residual is scaled the same way:
-        this equals adding it to the connector output. The add is done in float32: the VLM weights are
-        bfloat16 (8 bits of mantissa), where a residual below ~1/256 of the RGB token would be rounded away,
-        i.e. everything while the gate is still small. A zero residual leaves the prefix bit-identical."""
-        m = self.model
-        stock_embed_prefix = m.embed_prefix
+    def _install_hooks(self):
+        m, vlm, readers = self.model, self.model.vlm_with_expert, set(self.config.depth_readers)
+        sources = set(self.config.depth_reads)
+        stock_embed, stock_forward = m.embed_prefix, vlm.forward
         n = self.image_token_grid() ** 2
 
         def embed_prefix(images, img_masks, lang_tokens, lang_masks, state=None):
-            embs, pad_masks, att_masks = stock_embed_prefix(images, img_masks, lang_tokens, lang_masks, state=state)
-            res = m._depth_res
-            if res is None:
-                return embs, pad_masks, att_masks
-            m._depth_i += 1
+            embs, pad, att = stock_embed(images, img_masks, lang_tokens, lang_masks, state=state)
+            m._layout = None
+            if m._depth_tok is None:
+                return embs, pad, att
             lead = m.global_image_start_token.numel() if m.add_image_special_tokens else 0
             tail = m.image_end_token.numel() if m.add_image_special_tokens else 0
-            block = lead + n + tail
+            block, n_lang = lead + n + tail, lang_masks.shape[1]
             bsize, length, dim = embs.shape
-            if len(res) > len(images) or length < len(images) * block:
-                raise RuntimeError(f"prefix of {length} tokens cannot hold {len(images)} images of {block} tokens: "
-                                   "the depth hook is out of sync with this lerobot version")
-            add, ratios = None, []
-            for i, r in enumerate(res):
-                if r is None:
+            a = len(images) * block  # the depth tokens go right after the images
+            n_state = length - a - n_lang
+            if len(m._depth_tok) > len(images) or n_state < 1 or n_state > 2 or m.prefix_length > 0:
+                raise RuntimeError(f"unexpected prefix of {length} tokens ({len(images)} images of {block}, {n_lang} language): "
+                                   "the depth hook is out of sync with this lerobot version / config (prefix_length must be off)")
+            toks, valid, src = [], [], []
+            for i, tv in enumerate(m._depth_tok):
+                if tv is None:
                     continue
-                if r.shape != (bsize, n, dim):
-                    raise RuntimeError(f"depth residual {tuple(r.shape)} does not match the image-token block "
-                                       f"{(bsize, n, dim)} of image {i}")
-                if add is None:
-                    add = torch.zeros(embs.shape, dtype=torch.float32, device=embs.device)
-                start = i * block + lead
-                add[:, start:start + n] = r.float() * dim**0.5
-                with torch.no_grad():  # size of the depth signal relative to the RGB tokens it is added to
-                    size = add[:, start:start + n].norm(dim=-1).mean(1)
-                    kept = r.detach().flatten(1).any(1)  # samples whose depth was not dropped
-                    rel = size / embs[:, start:start + n].float().norm(dim=-1).mean(1)
-                    ratios.append((rel * kept).sum() / kept.sum().clamp(min=1))
-            if ratios:
-                m._depth_ratio = torch.stack(ratios).mean()
-            if add is not None:
-                embs = embs.float() + add
-            return embs, pad_masks, att_masks
+                t, v = tv
+                if t.shape != (bsize, n, dim) or v.shape != (bsize, n):
+                    raise RuntimeError(f"depth tokens {tuple(t.shape)} / {tuple(v.shape)} do not match {(bsize, n, dim)} of image {i}")
+                s = i * block + lead
+                toks.append(match_rms(t, embs[:, s:s + n]))
+                valid.append(v & pad[:, s:s + n])
+                src += range(s, s + n)
+            toks, valid = torch.cat(toks, 1), torch.cat(valid, 1)
+            b = a + toks.shape[1]
+            m._layout = {"a": a, "b": b, "lang_end": b + n_lang, "prefix": length + toks.shape[1], "valid": valid,
+                         "src": torch.tensor(src, device=embs.device), "n_valid": valid.sum(1, keepdim=True), "other": pad.sum(1, keepdim=True)}
+            embs = embs.float()  # bf16 would round the projector's output
+            return (torch.cat([embs[:, :a], toks, embs[:, a:]], 1), torch.cat([pad[:, :a], valid, pad[:, a:]], 1),
+                    torch.cat([att[:, :a], att.new_zeros(bsize, toks.shape[1]), att[:, a:]], 1))
 
-        m.embed_prefix = embed_prefix
+        def forward(attention_mask=None, position_ids=None, past_key_values=None, inputs_embeds=None, use_cache=None):
+            lay = m._layout
+            if lay is not None:
+                a, b, end = lay["a"], lay["b"], lay["prefix"]
+                mask = attention_mask.clone()
+                if inputs_embeds[0] is not None:  # training pass, or filling the prefix cache: rows = prefix (+ suffix)
+                    for group, rows in (("rgb", slice(0, a)), ("language", slice(b, lay["lang_end"])),
+                                        ("state", slice(lay["lang_end"], end)), ("action", slice(end, None))):
+                        if group not in readers:
+                            mask[:, rows, a:b] = False
+                    for group, cols in (("rgb", slice(0, a)), ("depth", slice(a, b)), ("language", slice(b, lay["lang_end"]))):
+                        if group not in sources:  # the depth rows
+                            mask[:, a:b, cols] = False
+                    pos = position_ids.clone()
+                    pos[:, b:] -= lay["n_valid"]  # cumsum counted the valid depth tokens
+                    pos[:, a:b] = pos[:, lay["src"]]
+                else:  # denoising step: rows = suffix, columns = cached prefix + suffix
+                    if "action" not in readers:
+                        mask[:, :, a:b] = False
+                    pos = position_ids - lay["n_valid"]
+                attention_mask, position_ids = mask, pos
+            return stock_forward(attention_mask=attention_mask, position_ids=position_ids, past_key_values=past_key_values,
+                                 inputs_embeds=inputs_embeds, use_cache=use_cache)
 
+        def attention(mask, batch_size, head_dim, q, k, v):
+            if m._probe is not None and m._layout is not None:
+                self._probe_attention(mask, head_dim, q, k)
+            return sdpa_attention(mask, batch_size, head_dim, q, k, v)
+
+        m.embed_prefix, vlm.forward, vlm.eager_attention_forward = embed_prefix, forward, attention
+
+    @torch.no_grad()
+    def _probe_attention(self, mask, head_dim, q, k):
+        lay, probe = self.model._layout, self.model._probe
+        a, b, end, rows, cols = lay["a"], lay["b"], lay["prefix"], q.shape[1], k.shape[1]
+        if rows > end:
+            pick = {"rgb": slice(0, a)}  # joint self-attention; the action rows also see each other, so only RGB is logged
+        elif rows == end:
+            pick = {"rgb": slice(0, a)}
+        elif cols == end:
+            pick = {"action": slice(0, rows)}  # expert cross-attention over the prefix
+        else:
+            return
+        groups = q.shape[2] // k.shape[2]
+        kk = k.repeat_interleave(groups, dim=2).float().transpose(1, 2)
+        w = torch.matmul(q.float().transpose(1, 2), kk.transpose(2, 3)) * head_dim**-0.5
+        w = torch.where(mask[:, None], w, torch.finfo(w.dtype).min).softmax(-1)
+        for name, r in pick.items():
+            probe.setdefault(name, []).append(float(w[:, :, r, a:b].sum(-1).mean()))
+
+    @torch.no_grad()
+    def attention_to_depth(self, batch, **kw) -> dict[str, float]:
+        """Share of attention that lands on depth tokens in one pass: of the action tokens' cross-attention and of the RGB
+        tokens. `attn_uniform` = share if all valid prefix tokens were attended equally. High attention is not proof of use
+        (the depth on / off error is), but a share near zero means depth is ignored."""
+        m = self.model
+        if not self.config.use_depth:
+            return {}
+        m._probe = {}
+        try:
+            self._uniform = 0.0
+            self.forward(batch, **kw)
+            out = {f"attn_{k}": sum(v) / len(v) for k, v in m._probe.items() if v}
+        finally:
+            m._probe = None
+        out["attn_uniform"] = self._uniform
+        return out
+
+    # ------------------------------------------------------------------ full-resolution RGB
     def prepare_images(self, batch):
         """Stock SmolVLA resizes with plain bilinear sampling, which skips pixels when shrinking a full-resolution
         frame (1280 -> 512). native_resize does the same letterbox geometry antialiased; stock then finds nothing left to do."""
@@ -228,12 +320,13 @@ class DepthSmolVLAPolicy(SmolVLAPolicy):
                 batch[k] = resize_rgb_antialias(img, w, h)
         return super().prepare_images(batch)
 
-    # ------------------------------------------------------------------ depth -> residual tokens
-    def depth_residuals(self, batch: dict) -> list[Tensor | None]:
-        """One entry per image SmolVLA will embed (same order as `prepare_images`): a (B, 64, 960) residual
-        for cameras with depth, None for the others."""
+    # ------------------------------------------------------------------ depth -> tokens
+    def depth_tokens(self, batch: dict) -> list[tuple[Tensor, Tensor] | None]:
+        """One entry per image SmolVLA will embed (same order as `prepare_images`): (tokens (B, 64, 960),
+        valid (B, 64)) for cameras with depth, None for the others."""
         cfg, m = self.config, self.model
-        out: list[Tensor | None] = []
+        out: list[tuple[Tensor, Tensor] | None] = []
+        keep = None  # depth dropout: the same samples lose the depth of ALL their cameras
         for key in (k for k in cfg.image_features if k in batch):
             dkey = cfg.depth_map.get(key)
             if dkey is None:
@@ -265,15 +358,16 @@ class DepthSmolVLAPolicy(SmolVLAPolicy):
                 d = resize_depth_like_rgb(d, m.depth_encoder.input_size, m.depth_encoder.input_size)
             elif cfg.resize_imgs_with_padding is not None:
                 d = resize_depth_like_rgb(d, *cfg.resize_imgs_with_padding)
-            res = m.depth_fusion(m.depth_encoder(d, cfg.depth_mask_invalid))
+            tok = m.depth_projector(m.depth_encoder(d, cfg.depth_mask_invalid))
+            valid = torch.ones(tok.shape[:2], dtype=torch.bool, device=tok.device)
             if cfg.depth_mask_invalid:
-                cell = d.shape[-1] // m.depth_fusion.out_grid
-                seen = F.max_pool2d((d > 0).float(), cell).flatten(1)[..., None]  # (B, 64, 1)
-                res = res * seen.to(res.dtype)
+                cell = d.shape[-1] // m.depth_projector.out_grid
+                valid = F.max_pool2d((d > 0).float(), cell).flatten(1) > 0
             if self.training and cfg.depth_dropout > 0:
-                keep = torch.rand(res.shape[0], 1, 1, device=res.device) >= cfg.depth_dropout
-                res = res * keep.to(res.dtype)
-            out.append(res)
+                if keep is None:
+                    keep = torch.rand(tok.shape[0], 1, device=tok.device) >= cfg.depth_dropout
+                valid = valid & keep
+            out.append((tok, valid))
         return out
 
     @contextlib.contextmanager
@@ -282,13 +376,16 @@ class DepthSmolVLAPolicy(SmolVLAPolicy):
         if not self.config.use_depth:
             yield
             return
-        m._depth_res, m._depth_i = self.depth_residuals(batch), 0
+        m._depth_tok, m._layout = self.depth_tokens(batch), None
         try:
             yield
-            if m._depth_i < 1:
+            if m._layout is None:
                 raise RuntimeError("embed_prefix never ran: the depth hook is out of sync with this lerobot version")
         finally:
-            m._depth_res = None
+            if m._layout is not None and m._probe is not None:
+                lay = m._layout
+                self._uniform = float((lay["n_valid"].float() / (lay["n_valid"] + lay["other"])).mean())
+            m._depth_tok = m._layout = None
 
     def forward(self, batch, noise=None, time=None, reduction: str = "mean"):
         with self._depth(batch):
@@ -373,7 +470,7 @@ class DepthSmolVLAPolicy(SmolVLAPolicy):
     def configure_trainable(self, mode: str = "lora", train_heads: bool = True,
                             train_connector: bool = False) -> dict[str, int]:
         """Freeze everything, then enable: the expert's LoRA adapters ("lora") or the whole expert ("expert"),
-        the depth fusion MLP + gate, and (train_heads) the state / action / time projections.
+        the depth projector, and (train_heads) the state / action / time projections.
         Of the VLM only its LoRA adapters (if it has any) and, with train_connector, the connector train.
         SigLIP, DeFM and the VLM's own text weights always stay frozen."""
         if mode not in TRAIN_MODES:
@@ -398,11 +495,11 @@ class DepthSmolVLAPolicy(SmolVLAPolicy):
             for h in HEADS:
                 getattr(m, h).requires_grad_(True)
         if self.config.use_depth:
-            m.depth_fusion.requires_grad_(True)
+            m.depth_projector.requires_grad_(True)
         return self.count_parameters()
 
     def count_parameters(self) -> dict[str, int]:
-        groups = {"depth_fusion": "model.depth_fusion.", "defm": "model.depth_encoder.",
+        groups = {"depth_projector": "model.depth_projector.", "defm": "model.depth_encoder.",
                   "expert": "model.vlm_with_expert.lm_expert.",
                   "connector": "model.vlm_with_expert.vlm.model.connector.", "vlm": "model.vlm_with_expert.vlm."}
         out = {f"{g}_{k}": 0 for g in (*groups, "heads") for k in ("trainable", "frozen")}
@@ -413,29 +510,18 @@ class DepthSmolVLAPolicy(SmolVLAPolicy):
         return out
 
     def param_groups(self, lr: float, depth_lr_mult: float = 4.0, vlm_lr_mult: float = 0.5) -> list[dict]:
-        """Optimizer groups: the new depth fusion weights get lr * depth_lr_mult (they start from scratch and
-        behind a zero gate), the pretrained VLM parts (connector, LoRA) lr * vlm_lr_mult, everything else lr."""
-        fusion, vlm = "model.depth_fusion.", "model.vlm_with_expert.vlm."
+        """Optimizer groups: the new depth projector weights get lr * depth_lr_mult (they start from scratch), the pretrained VLM parts (connector, LoRA) lr * vlm_lr_mult, everything else lr."""
+        proj, vlm = "model.depth_projector.", "model.vlm_with_expert.vlm."
         named = [(n, p) for n, p in self.named_parameters() if p.requires_grad]
-        depth = [p for n, p in named if n.startswith(fusion)]
+        depth = [p for n, p in named if n.startswith(proj)]
         backbone = [p for n, p in named if n.startswith(vlm)]
-        rest = [p for n, p in named if not n.startswith((fusion, vlm))]
+        rest = [p for n, p in named if not n.startswith((proj, vlm))]
         groups = [{"params": rest, "lr": lr, "lr_mult": 1.0, "name": "policy"}]
         if depth:
-            groups.append({"params": depth, "lr": lr * depth_lr_mult, "lr_mult": depth_lr_mult, "name": "depth_fusion"})
+            groups.append({"params": depth, "lr": lr * depth_lr_mult, "lr_mult": depth_lr_mult, "name": "depth_projector"})
         if backbone:
             groups.append({"params": backbone, "lr": lr * vlm_lr_mult, "lr_mult": vlm_lr_mult, "name": "vlm"})
         return [g for g in groups if g["params"]]
-
-    def gate_abs_mean(self) -> float:
-        return float(self.model.depth_fusion.gate.detach().abs().mean()) if self.config.use_depth else 0.0
-
-    def depth_ratio(self) -> float:
-        """|depth residual| / |RGB image token| in the last forward pass (mean over depth cameras). The gate value
-        alone says little: it multiplies an MLP output of arbitrary size."""
-        r = self.model._depth_ratio
-        return float(r) if r is not None else 0.0
-
 
 # ---------------------------------------------------------------------- build / load
 def _checkpoint_keys(init_from: str) -> set[str]:
@@ -459,7 +545,7 @@ def build_policy(init_from: str, input_features: dict, output_features: dict, *,
     project's checkpoints (e.g. the RGB-only run, to warm-start the RGB-D run from it).
 
     Weights present in `init_from` are loaded; the only weights allowed to be new are the depth branch (DeFM
-    comes from its own pretrained weights, the fusion MLP is fresh with a zero gate) and LoRA adapters."""
+    comes from its own pretrained weights, the projector is fresh) and LoRA adapters."""
     src = PreTrainedConfig.from_pretrained(init_from)
     base_fields = {f.name for f in dataclasses.fields(DepthSmolVLAConfig) if f.init}
     kw = {f.name: getattr(src, f.name) for f in dataclasses.fields(src) if f.init and f.name in base_fields}
@@ -481,7 +567,7 @@ def build_policy(init_from: str, input_features: dict, output_features: dict, *,
     policy = DepthSmolVLAPolicy.from_pretrained(init_from, config=cfg, strict=False)
 
     have, want = _checkpoint_keys(init_from), set(policy.state_dict())
-    missing = sorted(k for k in want - have if not k.startswith(("model.depth_encoder.", "model.depth_fusion.")))
+    missing = sorted(k for k in want - have if not k.startswith(("model.depth_encoder.", "model.depth_projector.")))
     if missing:
         raise RuntimeError(f"{len(missing)} weights of the policy are not in {init_from} and would stay randomly "
                            f"initialised, e.g. {missing[:5]}")

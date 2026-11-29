@@ -1,17 +1,16 @@
-"""Depth branch: frozen DeFM encoder -> trainable gated MLP -> residual on the RGB image tokens.
+"""Depth branch: frozen DeFM encoder -> trainable projector -> one depth token per RGB image token.
 
     metric depth (B, 1, H, W), metres
-      -> DeFM 3-channel metric normalisation (defm.preprocess_depth_batch), resized to `input_size`
+      -> DeFM 3-channel metric normalisation, resized to `input_size`
       -> frozen DeFM ViT (no grad, always eval)                 (B, C, g, g)      g = input_size / 14
       -> regroup to the VLM's token grid (g_out x g_out)         (B, g_out^2, C')
            "unshuffle": pixel_unshuffle by g / g_out, C' = C * (g / g_out)^2   (keeps the fine detail; this is
                          the same block layout SmolVLM's connector uses to go from 32 x 32 patches to 8 x 8)
            "avg":       average pool, C' = C
-      -> LayerNorm -> Linear -> GELU -> Linear -> * gate (per channel, init 0)   (B, g_out^2, vlm_dim)
+      -> LayerNorm -> Linear -> GELU -> Linear                   (B, g_out^2, vlm_dim)
 
-The output has exactly the shape of one camera's image-token block, so it is ADDED to those tokens: the
-prefix length the VLM sees never changes. With gate = 0 the output is exactly zero, so the model starts as
-the RGB-only policy and uses depth only as far as the gate opens.
+The output becomes SEPARATE prefix tokens (policy.py), never added to the RGB tokens: there is no fusion and no gate.
+Depth token (r, c) covers the same image region as RGB token (r, c).
 """
 
 from __future__ import annotations
@@ -81,8 +80,9 @@ def preprocess_valid(depth_m: Tensor, size: int) -> Tensor:
     return make_norm_transform(size, size, to_tensor=False)(torch.cat([c1, c2, c3], dim=1))
 
 
-class DepthFusion(nn.Module):
-    """Trainable part: (B, C, g, g) encoder features -> gated residual (B, g_out^2, out_dim)."""
+class DepthProjector(nn.Module):
+    """Trainable part: (B, C, g, g) encoder features -> depth tokens (B, g_out^2, out_dim). DeFM features live in their
+    own space, so some projection into the language model's width is unavoidable (as the connector does for RGB)."""
 
     def __init__(self, in_channels: int, in_grid: int, out_grid: int, out_dim: int, hidden: int = 1024,
                  pool: str = "unshuffle"):
@@ -99,7 +99,6 @@ class DepthFusion(nn.Module):
         self.norm = nn.LayerNorm(c)
         self.fc1 = nn.Linear(c, hidden)
         self.fc2 = nn.Linear(hidden, out_dim)
-        self.gate = nn.Parameter(torch.zeros(out_dim))  # 0 -> the policy is exactly the RGB policy
 
     @property
     def num_tokens(self) -> int:
@@ -111,8 +110,14 @@ class DepthFusion(nn.Module):
         if self.factor > 1:
             feat = F.pixel_unshuffle(feat, self.factor) if self.pool == "unshuffle" else F.avg_pool2d(feat, self.factor)
         tok = feat.flatten(2).transpose(1, 2)  # (B, g_out^2, C'), row-major like the image tokens
-        tok = tok.to(self.fc1.weight.dtype)
-        return self.fc2(F.gelu(self.fc1(self.norm(tok)))) * self.gate
+        return self.fc2(F.gelu(self.fc1(self.norm(tok.to(self.fc1.weight.dtype)))))
+
+
+def match_rms(tok: Tensor, like: Tensor) -> Tensor:
+    """Rescale every token of `tok` (B, N, D) to the mean RMS of the tokens `like` (B, M, D) of the same sample. Depth tokens
+    thus enter the language model at the size of RGB tokens: they can be ignored by attention, but not shrunk away."""
+    target = like.detach().float().pow(2).mean(-1).sqrt().mean(1)[:, None, None]
+    return tok.float() / tok.float().pow(2).mean(-1, keepdim=True).add(1e-12).sqrt() * target
 
 
 def resize_depth_like_rgb(depth: Tensor, width: int, height: int) -> Tensor:

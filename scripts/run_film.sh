@@ -2,12 +2,13 @@
 # Film the same seeds with the RGB and the RGB-D model, then make videos and RGB-vs-RGB-D stills (no training).
 #   export OMNI_KIT_ACCEPT_EULA=YES                 # your decision
 #   GPU=<n> SCENARIO=open_drawer bash scripts/run_film.sh
-# Settings: COND [low_contrast]  SEEDS [chosen by pick_film_seeds.py]  EXP [${SCENARIO}_vlmlora]  PORT [6042]
+# Settings: COND [low_contrast]  SEEDS [chosen by pick_film_seeds.py]  EXP [${SCENARIO}_dtok]  PORT [6042]
 # Output: videos/film_${EXP}_$COND/{rgb,rgbd} (frames), /mp4_rgb, /mp4_rgbd, /stills
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 ISAAC_ENV=${ISAAC_ENV:-defmvla-isaac}; TRAIN_ENV=${TRAIN_ENV:-defmvla}; GPU=${GPU:-}; SCENARIO=${SCENARIO:-}
-EXP=${EXP:-${SCENARIO}_vlmlora}; COND=${COND:-low_contrast}; PORT=${PORT:-6042}; OUT=videos/film_${EXP}_$COND
+EXP=${EXP:-${SCENARIO}_dtok}; COND=${COND:-low_contrast}; PORT=${PORT:-6042}; OUT=videos/film_${EXP}_$COND
 [[ "$GPU" =~ ^[0-9]+$ && -n "$SCENARIO" ]] || { echo "set GPU=<number> SCENARIO=<name>"; exit 2; }
 [ "${OMNI_KIT_ACCEPT_EULA:-}" = YES ] || { echo "Set OMNI_KIT_ACCEPT_EULA=YES yourself first (NVIDIA Omniverse EULA)."; exit 2; }
 mkdir -p logs videos

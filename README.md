@@ -1,54 +1,55 @@
 # defmVLA
 
-SmolVLA with a frozen [DeFM](https://github.com/leggedrobotics/defm) depth encoder. Depth tokens are added
-element-wise to the RGB image tokens of the same camera; the VLM sees the same number of tokens as stock
-SmolVLA. Built on lerobot 0.6.1 (`lerobot/smolvla_base`), following the DeFM fusion of
-[entry-VLA](https://github.com/tonyhoVN/entry-VLA) (`Pi0DepthDeFM`, written there for pi0.5) and its SmolVLA
-train / serve workflow.
+SmolVLA with a frozen [DeFM](https://github.com/leggedrobotics/defm) depth encoder, lerobot 0.6.1 (`lerobot/smolvla_base`).
+**This is the `depth-tokens` fork: depth enters as separate tokens with a custom attention mask. There is no fusion with the
+RGB tokens and no gate** (that design is on `main`; its RGB-D checkpoints do not load here, RGB-only ones do).
 
 ```
-RGB  (per camera) ─► SigLIP ─► connector (pixel-shuffle 4x4) ─► 64 tokens x 960 ──┐
-                     frozen     frozen                                           (+)─► x sqrt(960) ─┐
-depth (same camera) ─► DeFM ViT-S/14 @448 ─► 32x32x384 ─► unshuffle 4x4 ─► 8x8x6144                 │
-                       frozen                             ─► LayerNorm ─► MLP ─► x gate(init 0) ──┘  │
-                                                            trained                                  ▼
-                              [ image tokens | language tokens | state token ] ─► VLM (16 layers, frozen)
-                                                                                     │ keys / values
-                                                noisy action chunk ─► action expert (LoRA trained) ─► actions
+RGB   (per camera) -> SigLIP (frozen) -> connector (trained) -> 64 RGB tokens
+depth (same camera) -> DeFM ViT-S/14 @448 (frozen) -> 8x8x6144 -> LayerNorm -> MLP (trained) -> 64 depth tokens, same RMS as RGB
+[ RGB tokens | depth tokens | language | state ] -> VLM (16 layers, LoRA) -> action expert (fully trained) -> actions
 ```
 
-| Part | Parameters | State |
-|---|---|---|
-| SigLIP + connector + VLM text layers | ~350M | frozen |
-| DeFM ViT-S/14 | 22M | frozen, always eval, no grad |
-| Depth fusion (LayerNorm + MLP + gate) | ~7M | trained, 4x learning rate |
-| Action expert | ~100M, held in float32 | LoRA adapters trained, 1.3M at r=16 (`train.mode: expert` trains all of it) |
-| State / action / time projections | <1M | trained (`train.train_heads`) |
+| reads ->     | RGB | depth | language | state | action |
+|---|---|---|---|---|---|
+| **RGB**      | x | x | x |   |   |
+| **depth**    | x | x |   |   |   |
+| **language** | x |   | x |   |   |
+| **state**    | x |   | x | x |   |
+| **action**   | x | x | x | x | as stock |
+
+`model.depth_readers` (default `[rgb, action]`) sets who reads depth, `model.depth_reads` (default `[rgb, depth]`) what depth
+reads; language and state still get depth indirectly, through
+RGB tokens that have read it. A depth token has the position id of its RGB token; invalid (wrist outside 7-50 cm) and dropped
+depth is masked for everybody, so with all depth masked the policy is the RGB policy. `train_log.jsonl` logs
+`val_loss_no_depth` (same weights without depth tokens) and the share of attention on depth tokens (`attn_action`, `attn_rgb`;
+`attn_uniform` = the share if attention were spread evenly).
 
 ## The two design questions
 
-**1. Is adding depth tokens onto the SigLIP tokens sound?** The residual is added after the connector, where
-each of the 64 tokens stands for one cell of an 8x8 grid over the image. DeFM at 448 px gives 32x32 patches;
-grouping them 4x4 (`pixel_unshuffle`, the same block layout SmolVLM's connector uses) gives the same 8x8 grid,
-so depth token (r, c) covers the same image region as RGB token (r, c). The fusion output is multiplied by a
-gate that starts at 0, so at step 0 the model *is* the RGB policy and depth enters only as far as training
-opens the gate. Both of these are tested (`tests/test_policy.py`, `tests/test_fusion_and_data.py`).
+**1. Do depth tokens line up with RGB tokens?** Yes. Each RGB image becomes 64 tokens, one per cell of an 8x8 grid.
+DeFM at 448 px gives 32x32 patches; grouping them 4x4 (`pixel_unshuffle`, the block layout SmolVLM's connector uses)
+gives the same 8x8 grid, so depth token (r, c) covers the same image region as RGB token (r, c), and it gets RGB token
+(r, c)'s position id. The projector's output is scaled to the RMS of that camera's RGB tokens, so attention, not a scale
+factor, decides how much depth is used.
 
-**2. Does the projection fit the VLM's token count?** Yes, by construction: no tokens are appended. The
-fusion output is `(B, 64, 960)`, exactly one camera's image-token block, and it is summed into that block.
-Prefix length, padding masks, attention masks and position ids are identical with and without depth. The
-grid sizes are computed from the loaded VLM config (image size / patch size / connector scale), a mismatch
-raises at construction, and the hook checks the shape on every forward pass.
+**2. Does the longer prefix fit, and is the mask right everywhere?** The prefix grows by 64 tokens per depth camera (3 RGB +
+3 depth cameras: 433 tokens; SmolVLM2's context is 8192). SmolVLA runs attention in five shapes (training: joint
+self-attention, VLM self-attention + expert cross-attention; inference: cache prefill, two kinds of denoising step);
+`tests/test_depth_attention.py` checks the mask of every one of those calls, for every sample, layer and denoising step,
+against a mask built from the table above, then checks the behaviour without looking at masks (what changes when only depth
+or only the text changes, layer by layer; training == inference; samples independent; gradients reach valid depth only).
+Planting 13 bugs in the mask / position code, one at a time, 12 make these tests fail; the 13th (the guard for fully
+masked rows) changes nothing in torch 2.11.
 
-The hook wraps SmolVLA's `embed_prefix`: the stock function runs unmodified and the residual is then added to
-that camera's token block in the finished prefix (scaled by sqrt(960), as stock scales image tokens). No
-upstream code is copied.
+The hooks wrap SmolVLA's `embed_prefix` (insert the depth tokens) and the transformer's `forward` (edit mask and position
+ids); the stock functions run unmodified. No upstream code is copied.
 
 ## Layout
 
 ```
 src/defmvla/
-  fusion.py     DeFMEncoder (frozen), DepthFusion (trainable), depth letterboxing that matches the RGB one
+  fusion.py     DeFMEncoder (frozen), DepthProjector (trainable), depth letterboxing that matches the RGB one
   policy.py     DepthSmolVLAConfig / DepthSmolVLAPolicy, LoRA add / merge, freezing, build_policy / load_policy
   episodes.py   on-disk RGB-D episode format + EpisodeWriter        (numpy + pillow: runs in the Isaac env)
   data.py       torch Dataset over that format, normalisation statistics
@@ -125,7 +126,7 @@ Frames are stored at full resolution (`square=None`, `sim/cameras_full.yaml`: th
 resized once per encoder: RGB antialiased and letterboxed to 512x512 for SigLIP, depth (nearest neighbour) to 448x448
 for DeFM, same geometry. Train with `model.native_resize=true model.depth_mask_invalid=true
 model.wrist_depth_range=[0.07,0.5]` (the pipeline does): wrist depth outside 7-50 cm is invalid (0), DeFM's per-image
-scaling ignores invalid and padded pixels, and tokens with no valid depth get no depth residual. The settings are
+scaling ignores invalid and padded pixels, and depth tokens with no valid pixel are masked for every token. The settings are
 stored in the checkpoint, so live frames are treated the same; send full frames (no `square`).
 `RIG=square` (`square=640`: centre crop, then 640x640) is the earlier behaviour, kept for checkpoints trained that way.
 
@@ -161,9 +162,7 @@ CUDA_VISIBLE_DEVICES=1 python scripts/train.py --config configs/train_rgbd.yaml 
 
 Any key can be overridden on the command line (`train.steps=2000 model.lora_r=32
 data.train_roots='[data/normal_train,data/low_contrast_train]' train.run_dir=runs/rgbd_mixed_seed0`).
-`train_log.jsonl` logs loss, validation loss and `depth_gate` (mean |gate|) and `depth_ratio`
-(size of the depth residual relative to the RGB tokens). The gate alone does not say whether depth is used: it
-multiplies an MLP output of arbitrary size. The depth on / off error of step 3 does.
+`train_log.jsonl` logs loss and validation loss; with depth also `val_loss_no_depth` and the attention shares (see the top).
 
 Backbone adaptation (off in the yaml files, on in `scripts/run_pipeline.sh`): `model.vlm_lora_r=16` puts LoRA on
 the attention of the last `model.vlm_lora_layers` VLM layers and `train.train_connector=true` trains the image
@@ -187,7 +186,7 @@ python scripts/eval_offline.py --checkpoint runs/rgbd_normal_seed0/checkpoint_00
     --roots normal=data/normal_val low_contrast=data/low_contrast_val
 ```
 
-Reports the action error on held-out episodes with depth and with the depth residual switched off, per
+Reports the action error on held-out episodes with depth and with the depth tokens switched off, per
 condition. It is an open-loop number, not a success rate.
 
 ## 4. Freeze for deployment and copy to the workstation
@@ -197,7 +196,7 @@ python scripts/merge_for_deploy.py --checkpoint runs/rgbd_normal_seed0/checkpoin
 rsync -avP server:defmVLA/runs/rgbd_normal_seed0/checkpoint_005000_deploy runs/
 ```
 
-The `_deploy` directory is self-contained: weights (SmolVLA + DeFM + fusion, LoRA folded in), config,
+The `_deploy` directory is self-contained: weights (SmolVLA + DeFM + depth projector, LoRA folded in), config,
 normalisation statistics, and `defmvla_contract.json` (cameras, image size, depth convention).
 
 ## 5. Serve and roll out (workstation)
@@ -230,6 +229,13 @@ low-contrast rendering.
 
 ## What has been run
 
+This fork (depth tokens), locally on an RTX 4090: 58 tests pass (`tests/test_depth_attention.py` plus the updated earlier
+ones); 40 training steps on synthetic data with the pipeline recipe, merge, offline eval (depth on / off), serve self-test
+and a client round trip; peak 16.4 GB at batch 32 with 3 RGB + 3 depth cameras at full resolution. Not run yet: Isaac,
+real training.
+
+The list below is from the gated-fusion design on `main`; statements about the gate or residual do not apply to this fork.
+
 On a Windows laptop (CPU, lerobot 0.6.1, torch 2.11, transformers 5.5, numpy 2.2), with the real
 `smolvla_base`, SmolVLM2 and DeFM ViT-S weights:
 
@@ -255,8 +261,8 @@ training long enough to say whether depth helps.
 ## Notes
 
 - **Precision**: `smolvla_base` stores the VLM and most of the action expert in bfloat16, and lerobot keeps
-  them that way. Two consequences were handled: the depth residual is added in float32 (in bf16 a small
-  residual is rounded away while the gate is near 0), and the action expert is held in float32
+  them that way. Two consequences were handled: the depth tokens enter the prefix in float32 (bf16 would round
+  the projector's output), and the action expert is held in float32
   (`expert_float32`, an exact cast) so LoRA updates and the LoRA merge are not rounded. The frozen VLM stays
   bf16; with `precision: bf16` the forward pass runs under autocast as usual.
 
@@ -267,10 +273,11 @@ training long enough to say whether depth helps.
   channel is a per-image min-max, so a far background pixel compresses the near range; if that turns out to
   matter (e.g. for the wrist cameras), set a clamp in metres. It applies to all cameras and is saved in the
   checkpoint.
-- **Memory**: the depth residual enters before the frozen VLM layers, so the backward pass runs through
-  those layers for the image tokens. Weights there get no gradient, but activations are kept; expect higher
-  memory than stock expert-only training. Lower `batch_size` and raise `grad_accum` if needed.
-- **Depth dropout** (`depth_dropout: 0.25`): a quarter of the training samples see no depth. It keeps the
-  RGB path alive; set it to 0 for a policy that always has depth. Report it as a variable.
+- **Memory**: depth tokens make the prefix longer and gradients run back through all VLM layers to the projector;
+  attention runs memory-efficient (`sdpa_attention`, same result as SmolVLA's eager attention). Lower `batch_size` and
+  raise `grad_accum` if needed.
+- **Depth dropout** (`depth_dropout: 0.25`): a quarter of the training samples lose the depth of all their cameras.
+  With all depth masked the network computes exactly its own RGB-only path, so `--depth-off` evaluation is not out of
+  distribution. Set it to 0 for a policy that always has depth. Report it as a variable.
 - **GPU selection**: `CUDA_VISIBLE_DEVICES=N` with `device: cuda` (lerobot's config does not accept `cuda:N`).
-- **Adding DeFM ViT-L**: `model.defm_variant=defm_vit_l14`; the fusion input width follows automatically.
+- **Adding DeFM ViT-L**: `model.defm_variant=defm_vit_l14`; the projector input width follows automatically.

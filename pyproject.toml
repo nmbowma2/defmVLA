@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "defmvla"
 version = "0.1.0"
-description = "SmolVLA with a frozen DeFM depth encoder fused element-wise into the RGB image tokens."
+description = "SmolVLA with a frozen DeFM depth encoder as separate tokens with a custom attention mask."
 requires-python = ">=3.11"
 # Core (episode format, recorder) is numpy + pillow only, so it can be installed into the Isaac Sim python env
 # with `pip install --no-deps -e .`. The model / training stack is the `train` extra (see envs/setup_env.sh).
@@ -27,6 +27,7 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["src", "tests"]
 markers = [
     "weights: needs lerobot + the SmolVLA / SmolVLM2 / DeFM weights (downloads on first run)",
 ]

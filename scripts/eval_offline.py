@@ -8,7 +8,7 @@ the headless server, and its depth ablation shows how much the policy actually r
 
 Per split it reports the mean absolute action error (un-normalised units, valid steps only) for
   depth      the policy as trained
-  no_depth   the same weights with the depth residual switched off (RGB only through the same network)
+  no_depth   the same weights without any depth token (RGB only through the same network)
 """
 
 import argparse

@@ -1,4 +1,4 @@
-"""Offline tests: no weights, no lerobot model. Fusion shapes, zero gate, spatial alignment, episode format."""
+"""Offline tests: no weights, no lerobot model. Projector shapes, spatial alignment, episode format."""
 
 import numpy as np
 import pytest
@@ -6,24 +6,14 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from defmvla.episodes import EpisodeWriter, depth_m_to_u16, depth_u16_to_m, read_meta, write_synthetic  # noqa: E402
-from defmvla.fusion import DepthFusion, resize_depth_like_rgb, token_grid  # noqa: E402
+from defmvla.fusion import DepthProjector, match_rms, resize_depth_like_rgb, token_grid  # noqa: E402
 
 
 @pytest.mark.parametrize("pool", ["unshuffle", "avg"])
-def test_fusion_gives_exactly_one_image_token_block(pool):
-    f = DepthFusion(in_channels=384, in_grid=32, out_grid=8, out_dim=960, pool=pool)
-    out = f(torch.randn(3, 384, 32, 32))
-    assert out.shape == (3, 64, 960)  # 64 tokens x 960: the shape of SmolVLA's image tokens for one camera
-    assert f.num_tokens == 64 and token_grid(64) == 8
-
-
-def test_zero_gate_is_exactly_zero_and_gate_gets_gradient():
-    f = DepthFusion(384, 32, 8, 960)
-    out = f(torch.randn(2, 384, 32, 32))
-    assert torch.count_nonzero(out) == 0
-    (out + 1.0).pow(2).sum().backward()  # any downstream loss
-    assert f.gate.grad.abs().sum() > 0  # the gate can open even though the MLP gets no gradient at step 0
-    assert f.fc2.weight.grad.abs().sum() == 0
+def test_projector_gives_one_token_per_image_token(pool):
+    f = DepthProjector(in_channels=384, in_grid=32, out_grid=8, out_dim=960, pool=pool)
+    assert f(torch.randn(3, 384, 32, 32)).shape == (3, 64, 960)
+    assert f.num_tokens == 64 and token_grid(64) == 8 and not hasattr(f, "gate")
 
 
 @pytest.mark.parametrize("pool", ["unshuffle", "avg"])
@@ -31,20 +21,26 @@ def test_token_i_only_sees_its_own_4x4_block(pool):
     """Token (r, c) of the 8 x 8 grid must depend only on DeFM patches [4r:4r+4, 4c:4c+4] (row-major), i.e.
     the same image region as SmolVLA's RGB token (r, c)."""
     torch.manual_seed(0)
-    f = DepthFusion(16, 32, 8, 32, hidden=64, pool=pool)
-    f.gate.data.fill_(1.0)
+    f = DepthProjector(16, 32, 8, 32, hidden=64, pool=pool)
     x = torch.randn(1, 16, 32, 32)
     base = f(x)
     r, c = 5, 2
     x2 = x.clone()
-    x2[:, :, 4 * r:4 * r + 4, 4 * c:4 * c + 4] += 1.0
+    x2[:, :, 4 * r:4 * r + 4, 4 * c:4 * c + 4] += torch.randn(4, 4)
     changed = (f(x2) - base).abs().sum(-1)[0] > 1e-6
     assert changed.nonzero().flatten().tolist() == [r * 8 + c]
 
 
+def test_match_rms():
+    like, tok = torch.randn(2, 64, 960) * 7, torch.randn(2, 64, 960) * 0.01
+    rms = match_rms(tok, like).pow(2).mean(-1).sqrt()
+    assert torch.allclose(rms, like.pow(2).mean(-1).sqrt().mean(1, keepdim=True).expand_as(rms), rtol=1e-3)
+    assert torch.isfinite(match_rms(torch.zeros_like(tok), like)).all()
+
+
 def test_bad_grid_is_rejected():
     with pytest.raises(ValueError):
-        DepthFusion(384, in_grid=30, out_grid=8, out_dim=960)
+        DepthProjector(384, in_grid=30, out_grid=8, out_dim=960)
     with pytest.raises(ValueError):
         token_grid(60)
 

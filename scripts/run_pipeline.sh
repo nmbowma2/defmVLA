@@ -21,14 +21,17 @@
 #   LC_VAL_EPS [5] per validation worker of low-contrast validation episodes (10, offline diagnostic only);
 #   STEPS [10000] per model, checkpoints every SAVE_EVERY [2000]; CK_RULE [best] evaluate the saved checkpoint with the
 #     lowest NORMAL validation loss (last = the final one);
-#   EXP [${SCENARIO}_full, or ${SCENARIO}_vlmlora with RIG=square] tag for the trained models (a new tag retrains; recordings are reused: their stages are .done);
+#   EXP [${SCENARIO}_dtok] tag for the trained models (a new tag retrains; recordings are reused: their stages are .done);
 #   TRAIN_EXTRA [see below] train.py overrides, the same for the RGB and the RGB-D model
 #     (TRAIN_EXTRA="" = the plain configs/train_*.yaml recipe)
 #   EVAL_EPS [40] closed-loop episodes per (model, condition) [4 runs]; PORT [6040];  DRY_RUN=1 prints the plan only.
+#   DATA_FROM [unset] another checkout whose finished recordings to reuse (linked, not copied), e.g.
+#     RIG=square DATA_FROM=../defmVLA  = the data the earlier ${SCENARIO}_vlmlora models were trained and validated on.
 # Seeds: train 0.. (worker w: +100000*w), validation 1,000,000.. (low-contrast validation uses the SAME layouts),
 # closed-loop eval 2,000,000.. (identical for every model and condition, so the comparisons are paired).
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"   # this checkout, even if the env has another defmVLA installed
 
 ISAAC_ENV=${ISAAC_ENV:-defmvla-isaac}; TRAIN_ENV=${TRAIN_ENV:-defmvla}; GPU=${GPU:-}
 WORKERS=${WORKERS:-4}; EPS=${EPS:-25}; VAL_WORKERS=${VAL_WORKERS:-2}; VAL_EPS=${VAL_EPS:-10}; LC_VAL_EPS=${LC_VAL_EPS:-5}
@@ -36,13 +39,13 @@ STEPS=${STEPS:-10000}; SAVE_EVERY=${SAVE_EVERY:-2000}; EVAL_EPS=${EVAL_EPS:-40};
 SCENARIO=${SCENARIO:-}                  # REQUIRED: pick_place | pick_place_camo | open_drawer (sim/duo_env.py)
 RIG=${RIG:-full}
 case "$RIG" in
-  full)   EXP=${EXP:-${SCENARIO}_full}; RIG_ARGS=(--cameras-yaml sim/cameras_full.yaml --square 0) ;;
-  square) EXP=${EXP:-${SCENARIO}_vlmlora}; RIG_ARGS=() ;;
+  full)   EXP=${EXP:-${SCENARIO}_dtok}; RIG_ARGS=(--cameras-yaml sim/cameras_full.yaml --square 0) ;;
+  square) EXP=${EXP:-${SCENARIO}_dtok_square}; RIG_ARGS=() ;;
   *) echo "RIG=full|square"; exit 2 ;;
 esac                                    # tag of the trained models: runs/${EXP}_{rgb,rgbd}, results/closed_${EXP}_*
 export CK_RULE=${CK_RULE:-best}
 # entry-VLA's recipe (whole action expert, 16-step chunks, 8 executed, arm prompt) + backbone adaptation: the connector
-# (image projector) trains fully, rank-16 LoRA on the attention of all 16 VLM layers (depth joins before the first one), both at half the lr
+# (image projector) trains fully, rank-16 LoRA on the attention of all 16 VLM layers (depth tokens join before the first one), both at half the lr
 TRAIN_EXTRA=${TRAIN_EXTRA-train.mode=expert model.horizon=16 model.n_action_steps=8 data.arm_prompt=true model.vlm_lora_r=16 model.vlm_lora_layers=16 model.vlm_lora_dropout=0.05 train.train_connector=true train.vlm_lr_mult=0.5 train.val_every=1000 train.val_batches=64}
 [ "$RIG" = full ] && TRAIN_EXTRA="$TRAIN_EXTRA model.native_resize=true model.depth_mask_invalid=true model.wrist_depth_range=[0.07,0.5]"
 case "$SCENARIO" in pick_place|pick_place_camo|open_drawer) ;;
@@ -146,13 +149,38 @@ for c, f in (("normal", f"results/{exp}_offline_rgbd.json"), ("low_contrast", f"
     print(f"{c:14s} on {on:.5f}  off {off:.5f}  off vs on {100 * (off / on - 1):+.1f} %")
 f = f"runs/{exp}_rgbd/train_log.jsonl"
 if os.path.exists(f):
-    r = [json.loads(x) for x in open(f) if x.strip()][-1]
-    print(f"end of training: depth_gate {r['depth_gate']}  depth signal / RGB token size {r.get('depth_ratio', 'not logged')}")
+    r = [x for x in (json.loads(l) for l in open(f) if l.strip()) if "val_loss" in x][-1]
+    print(f"end of training: val loss {r['val_loss']}  without depth {r.get('val_loss_no_depth')}  attention on depth tokens: "
+          f"action {r.get('attn_action')}  rgb {r.get('attn_rgb')}  (uniform would be {r.get('attn_uniform')})")
 for m in ("rgb", "rgbd"):
     f = f"runs/{exp}_{m}/selected_checkpoint.txt"
     if os.path.exists(f): print(f"evaluated checkpoint {m}: {open(f).read().strip()}")
 EOF
 }
+
+# DATA_FROM=<another checkout>: reuse ITS finished recordings (symlinks into data/) instead of recording again, e.g. the
+# main repo's data, so both models train on exactly the episodes of earlier runs. A recording counts only if that checkout
+# marked it done; the worker counts are taken from it, so the training / validation roots are the same as there.
+if [ -n "${DATA_FROM:-}" ]; then
+  for split in normal_train normal_val low_contrast_val; do
+    st="rec_${D}_$split"; src=$(cd "$DATA_FROM" 2>/dev/null && pwd)/data
+    [ -e "$DATA_FROM/logs/pipeline/$st.done" ] || { echo "DATA_FROM: $DATA_FROM/logs/pipeline/$st.done is missing (recording absent or unfinished there)"; exit 2; }
+    n=0; for d in "$src/${D}_${split}"_w*; do [ -d "$d" ] && n=$((n + 1)); done
+    [ "$n" -gt 0 ] || { echo "DATA_FROM: no $src/${D}_${split}_w*"; exit 2; }
+    case $split in normal_train) WORKERS=$n ;; normal_val) VAL_WORKERS=$n ;;
+      low_contrast_val) [ "$n" = "$VAL_WORKERS" ] || { echo "DATA_FROM: $n low-contrast vs $VAL_WORKERS normal validation workers"; exit 2; } ;; esac
+    if [ "${DRY_RUN:-0}" != 1 ] && [ ! -e "$P/$st.done" ]; then
+      for d in "$src/${D}_${split}"_w*; do
+        l="data/$(basename "$d")"
+        if [ -e "$l" ] || [ -L "$l" ]; then
+          [ "$(readlink -f "$l")" = "$(readlink -f "$d")" ] || { echo "DATA_FROM: $l exists and is not $d"; exit 2; }
+        else ln -s "$d" "$l"; fi
+      done
+      touch "$P/$st.done"
+    fi
+    say "data   $st from $src ($n workers)"
+  done
+fi
 
 say "plan: SCENARIO=$SCENARIO EXP=$EXP extra=[$TRAIN_EXTRA] GPU=$GPU  train=normal only, $((WORKERS * EPS)) episodes ($WORKERS workers x $EPS)  val=normal $((VAL_WORKERS * VAL_EPS)) + low_contrast $((VAL_WORKERS * LC_VAL_EPS)) (diagnostic)  steps=$STEPS (ckpt every $SAVE_EVERY)  closed-loop=$EVAL_EPS episodes x {rgb,rgbd} x {normal,low_contrast}"
 

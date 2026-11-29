@@ -6,15 +6,16 @@
 #
 #   export OMNI_KIT_ACCEPT_EULA=YES                 # your decision, as for run_pipeline.sh
 #   GPU=<n> SCENARIO=open_drawer bash scripts/run_ablation.sh
-# RIG=full|square must match the training data (default: full if EXP ends in _full, else square)
-# Settings: EXP [${SCENARIO}_vlmlora]  CONDS [low_contrast]  RUNS [rgbd_off rgb_same rgbd_repeat]  EVAL_EPS [40]  PORT [6041]
+# RIG=full|square must match the training data (default: square if EXP ends in _square, else full)
+# Settings: EXP [${SCENARIO}_dtok]  CONDS [low_contrast]  RUNS [rgbd_off rgb_same rgbd_repeat]  EVAL_EPS [40]  PORT [6041]
 #   ISAAC_ENV [defmvla-isaac]  TRAIN_ENV [defmvla].  Output: results/closed_${EXP}_<run>_<condition>.json and
 #   results/ablation_$EXP.txt. Existing result files are kept, so a re-run resumes.
 set -uo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 ISAAC_ENV=${ISAAC_ENV:-defmvla-isaac}; TRAIN_ENV=${TRAIN_ENV:-defmvla}; GPU=${GPU:-}; SCENARIO=${SCENARIO:-}
-EXP=${EXP:-${SCENARIO}_vlmlora}; CONDS=${CONDS:-low_contrast}; RUNS=${RUNS:-rgbd_off rgb_same rgbd_repeat}
-EVAL_EPS=${EVAL_EPS:-40}; case "$EXP" in *_full) RIG=${RIG:-full} ;; *) RIG=${RIG:-square} ;; esac; RIG_ARGS=()
+EXP=${EXP:-${SCENARIO}_dtok}; CONDS=${CONDS:-low_contrast}; RUNS=${RUNS:-rgbd_off rgb_same rgbd_repeat}
+EVAL_EPS=${EVAL_EPS:-40}; case "$EXP" in *_square|*_vlmlora) RIG=${RIG:-square} ;; *) RIG=${RIG:-full} ;; esac; RIG_ARGS=()
 [ "$RIG" = full ] && RIG_ARGS=(--cameras-yaml sim/cameras_full.yaml --square 0)
 PORT=${PORT:-6041}
 case "$SCENARIO" in pick_place|pick_place_camo|open_drawer) ;; *) echo "set SCENARIO=pick_place|pick_place_camo|open_drawer"; exit 2 ;; esac

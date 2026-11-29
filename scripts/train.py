@@ -6,7 +6,7 @@
   python scripts/train.py --config configs/train_rgbd.yaml train.steps=2000 model.lora_r=32   # overrides
   CUDA_VISIBLE_DEVICES=1 python scripts/train.py --config ...                 # pick a GPU on the server
 
-Frozen: SigLIP, VLM layers, DeFM.  Trained: depth fusion (MLP + gate), the action expert (LoRA adapters by
+Frozen: SigLIP, VLM layers, DeFM.  Trained: depth projector (MLP), the action expert (LoRA adapters by
 default, train.mode=expert for all of it) and, with train.train_heads, the state / action / time projections.
 Off by default: model.vlm_lora_r > 0 (LoRA on the attention of the last model.vlm_lora_layers VLM layers) and
 train.train_connector=true (the VLM's image projector, all of it); both use lr * train.vlm_lr_mult. Checkpoints hold the policy, its pre/post-processors (normalisation statistics of the TRAIN split)
@@ -31,7 +31,7 @@ DEFAULTS = {
              "arm_prompt": False},   # True: task text "<left|right> arm: ..." (which arm moves is read from the data)
     "model": {"init_from": "lerobot/smolvla_base", "use_depth": True, "horizon": 50, "n_action_steps": 50,
               "defm_variant": "defm_vit_s14", "defm_weights_path": None, "defm_input_size": 448,
-              "depth_pool": "unshuffle", "depth_hidden": 1024, "depth_max_m": 0.0, "depth_dropout": 0.25,
+              "depth_pool": "unshuffle", "depth_hidden": 1024, "depth_max_m": 0.0, "depth_readers": ["rgb", "action"], "depth_reads": ["rgb", "depth"], "depth_dropout": 0.25,
               "depth_noise_m": 0.0, "wrist_depth_range": None, "depth_mask_invalid": False, "native_resize": False, "lora_r": 16, "lora_alpha": 32, "lora_dropout": 0.0,
               "lora_targets": ["q_proj", "k_proj", "v_proj", "o_proj"],
               "vlm_lora_r": 0, "vlm_lora_alpha": 32, "vlm_lora_dropout": 0.0, "vlm_lora_layers": 8,
@@ -132,7 +132,7 @@ def main(argv=None):
         freeze_vision_encoder=True, train_expert_only=True, use_amp=T["precision"] != "fp32",
         defm_variant=M["defm_variant"], defm_weights_path=M["defm_weights_path"],
         defm_input_size=M["defm_input_size"], depth_pool=M["depth_pool"], depth_hidden=M["depth_hidden"],
-        depth_max_m=M["depth_max_m"], depth_dropout=M["depth_dropout"], depth_noise_m=M["depth_noise_m"],
+        depth_max_m=M["depth_max_m"], depth_readers=list(M["depth_readers"]), depth_reads=list(M["depth_reads"]), depth_dropout=M["depth_dropout"], depth_noise_m=M["depth_noise_m"],
         depth_range_m=depth_range, depth_mask_invalid=M["depth_mask_invalid"], native_resize=M["native_resize"])
     counts = policy.configure_trainable(T["mode"], T["train_heads"], T["train_connector"])
     print(json.dumps({"parameters": counts}), flush=True)
@@ -142,7 +142,7 @@ def main(argv=None):
                 "state_dim": meta["state_dim"], "action_dim": meta["action_dim"], "fps": meta["fps"],
                 "horizon": M["horizon"], "n_action_steps": M["n_action_steps"], "use_depth": M["use_depth"],
                 "depth": "planar z-depth in metres, pixel-aligned with the RGB of the same camera, 0 = invalid",
-                "depth_max_m": M["depth_max_m"], "depth_range_m": depth_range, "native_resize": M["native_resize"], "defm_variant": M["defm_variant"], "init_from": M["init_from"],
+                "depth_max_m": M["depth_max_m"], "depth_tokens": True, "depth_readers": list(M["depth_readers"]), "depth_reads": list(M["depth_reads"]), "depth_range_m": depth_range, "native_resize": M["native_resize"], "defm_variant": M["defm_variant"], "init_from": M["init_from"],
                 "arm_prompt": D["arm_prompt"], "train_roots": D["train_roots"], "train_mode": T["mode"], "lora_r": policy.config.lora_r,
                 "vlm_lora_r": policy.config.vlm_lora_r, "vlm_lora_layers": policy.config.vlm_lora_layers, "train_connector": T["train_connector"]}
 
@@ -168,6 +168,16 @@ def main(argv=None):
         batch = preprocess(pre, batch, T["device"])
         with torch.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=amp):
             return policy.forward(batch, **kw)[0]
+
+    @torch.no_grad()
+    def attention_share():
+        """Share of attention on depth tokens, first validation batch (see DepthSmolVLAPolicy.attention_to_depth)."""
+        policy.eval()
+        b = preprocess(pre, next(iter(val_loader)), T["device"])
+        with torch.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=amp):
+            out = policy.attention_to_depth(b)
+        policy.train()
+        return {k: round(v, 5) for k, v in out.items()}
 
     @torch.no_grad()
     def validate():
@@ -216,12 +226,17 @@ def main(argv=None):
         step += 1
         if step % T["log_every"] == 0 or step == 1:
             rec = {"step": step, "loss": round(tot, 5), "grad_norm": round(gn, 4), "lr": opt.param_groups[0]["lr"],
-                   "depth_gate": round(policy.gate_abs_mean(), 6),
-                   "depth_ratio": round(policy.depth_ratio(), 5), "elapsed_s": round(time.time() - t0, 1)}
+                   "elapsed_s": round(time.time() - t0, 1)}
             if dev.type == "cuda":
                 rec["peak_gb"] = round(torch.cuda.max_memory_allocated(dev) / 2**30, 2)
             if val_loader is not None and (step % T["val_every"] == 0 or step == T["steps"]):
                 rec["val_loss"] = round(validate(), 5)
+                if M["use_depth"]:  # the same weights and samples without any depth token; higher = depth is used
+                    policy.config.use_depth = False
+                    rec["val_loss_no_depth"] = round(validate(), 5)
+                    policy.config.use_depth = True
+                    val_gen.manual_seed(1234)
+                    rec.update(attention_share())
             logf.write(json.dumps(rec) + "\n")
             logf.flush()
             print(json.dumps(rec), flush=True)
