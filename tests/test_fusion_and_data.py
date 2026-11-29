@@ -26,7 +26,7 @@ def test_token_i_only_sees_its_own_4x4_block(pool):
     base = f(x)
     r, c = 5, 2
     x2 = x.clone()
-    x2[:, :, 4 * r:4 * r + 4, 4 * c:4 * c + 4] += torch.randn(4, 4)
+    x2[:, :, 4 * r:4 * r + 4, 4 * c:4 * c + 4] += torch.randn(16, 4, 4)  # per channel: a shift shared by all channels is removed by the LayerNorm
     changed = (f(x2) - base).abs().sum(-1)[0] > 1e-6
     assert changed.nonzero().flatten().tolist() == [r * 8 + c]
 
