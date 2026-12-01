@@ -7,7 +7,8 @@ Layout (the same for state and action, so recorded data and rollouts agree):
 
 Cameras (RGB + planar depth): left_wrist, right_wrist (D405 on the hands), front (D435). Rig: sim/cameras.yaml.
 Conditions: "normal", "low_contrast" (dim light, near-identical grey table / objects, neutral floor).
-Scenarios (the arm, left or right, is chosen per seed; the other one stays parked):
+Scenarios (the arm, left or right, is chosen per seed; the other one rests at its home pose, gripper open: the two
+home poses are mirror images of each other, see home_q):
     pick_place              pick the opaque cube on the arm's side and put it in the bowl on that side
     pick_place_camo         the same with the cube coloured like the table: hard to see in RGB, plain in depth (a glass
                             cube was tried and dropped: Isaac's real-time renderer draws glass dark, i.e. EASIER in RGB)
@@ -29,7 +30,7 @@ from isaacsim.core.utils.types import ArticulationAction
 from isaacsim.sensors.camera import Camera
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, UsdShade
 
-from duo_kin import Arm, Chain
+from duo_kin import Arm, Chain, mirror_q
 from rig import layout, render_window
 
 HERE = Path(__file__).resolve().parent
@@ -38,12 +39,12 @@ SIDES = ("left", "right")
 ARM_DOF = ["fr3_joint%d" % i for i in range(1, 8)]
 FINGERS = ["fr3_finger_joint1", "fr3_finger_joint2"]
 FINGER_OPEN = 0.04                                      # finger joint travel (m): gripper 0 = open
-PARK = np.array([0, -0.5, 0, -2.4, 0, 1.9, 0.785])      # neutral pose of the arm that is not working
-IDLE = np.concatenate([PARK, [0.0]])                    # its 8-entry target: parked, gripper open
 STATE_ARM, STATE_GRIP = np.r_[0:7, 8:15], np.array([7, 15])     # where the joints / grippers sit in the 16-vector
-# The pick-and-place layout (cube, bowl, start pose, table, mat) belongs to the camera rig: defaults in sim/rig.py, overridden
+# Rest pose of the RIGHT arm as on the physical system: the start pose of the working arm and the pose the idle arm holds.
+# The left arm rests at its mirror image, mirror_q(REST_RIGHT) (see home_q).
+REST_RIGHT = np.array([0, -0.5, 0, -2.4, 0, 1.9, 0.785])
+# The pick-and-place layout (cube, bowl, table, mat) belongs to the camera rig: defaults in sim/rig.py, overridden
 # by the `layout` section of the rig file (sim/cameras_full.yaml: placed for, and measured with, the 1280x720 ego camera).
-HOME_DRAWER = (0.28, 0.32, 0.30)     # open_drawer start: further back, so the arm starts clear of the cabinet front (x >= 0.38)
 TABLE_X_DRAWER = (0.18, 1.30)        # open_drawer: longer, the cabinet (x up to ~1.1) stands on it (sim only, no real cabinet)
 # cabinet = None keeps the stock cabinet look, a colour paints all of it (handle too). mat = None: no mat (uniform table).
 # pick_place_camo gives the cube the colour of the surface it stands on (the mat, else the table).
@@ -69,8 +70,13 @@ BOWL_PARTS = [((0, 0, 0.005), (0.16, 0.16, 0.01)), ((0.075, 0, 0.03), (0.01, 0.1
               ((0, -0.075, 0.03), (0.16, 0.01, 0.05))]
 BOWL_SUCCESS_M = 0.07                # cube centre within this of the bowl centre (x, y) and this above the table
 CABINET_USD = "/Isaac/Props/Sektion_Cabinet/sektion_cabinet_instanceable.usd"   # relative to the Isaac asset root
-CAB_NOM = (0.74, 0.0)            # cabinet origin xy (drawers face the robot, -x). 0.74 +- 0.04 puts the bottom-drawer handle on
-                                 # rows ~66-111 of 480 in the calibrated front camera (0.88 put it on the top edge)
+CAB_NOM = (0.89, 0.0)            # cabinet origin xy (drawers face the robot, -x), randomised by +-CAB_JITTER
+CAB_JITTER = (0.02, 0.03)
+# Two limits pin the cabinet x (origin 0.87 .. 0.91):
+#   - clear of the arms at rest (REST_RIGHT, mirrored): the door face is 0.324 in front of the origin and the D405s reach
+#     x = 0.535 inside the cabinet's width, so the origin needs >= 0.859 (0.87 leaves 1.1 cm);
+#   - bottom-drawer handle fully in the front camera (sim/cameras_full.yaml): origin <= ~0.915 (0.91 puts it on rows 5-41
+#     of 720; 0.87 on 26-63). The old 0.74 +- 0.04 suited the old IK start pose, which sat further back.
 CAB_Z = 0.4                      # cabinet origin above the surface it stands on (the table)
 CAB_QUAT = (0.0, 0.0, 0.0, 1.0)  # 180 deg about z (w, x, y, z)
 # Which drawer: the bottom one. With the calibrated ego camera (sim/cameras.yaml) and the cabinet on the real table
@@ -315,11 +321,20 @@ class DuoSim:
         return out
 
     def home_q(self, side):
-        if side not in self._home:
-            sgn = 1 if side == "left" else -1
-            h = HOME_DRAWER if self.scenario == "open_drawer" else self.layout["home_nom"]
-            self._home[side] = self.arms[side].solve(np.array([h[0], sgn * h[1], self.table_z + h[2]]))[0]
+        """Start pose of the working arm and rest pose of the idle one: REST_RIGHT (the physical right arm's rest pose) for
+        the right arm, its exact joint-space mirror for the left, so both hands, their fingers and their D405s rest
+        mirror-symmetric."""
+        if not self._home:
+            q_left = mirror_q(REST_RIGHT)
+            lim = self.arms["left"].lim
+            if not ((q_left >= lim[:, 0]) & (q_left <= lim[:, 1])).all():
+                raise RuntimeError(f"mirrored rest pose {q_left.round(3)} is outside the left arm's joint limits")
+            self._home = dict(left=q_left, right=REST_RIGHT.copy())
         return self._home[side]
+
+    def idle8(self, side):
+        """8-entry target of the arm that is not working: its home pose, gripper open."""
+        return np.append(self.home_q(side), 0.0)
 
     # ---------- episode
     def reset(self, seed, arm=None):
@@ -329,7 +344,8 @@ class DuoSim:
         arm = arm or str(rng.choice(["left", "right"]))
         sgn = 1.0 if arm == "left" else -1.0
         if self.scenario == "open_drawer":
-            cab_xy = np.array([CAB_NOM[0] + rng.uniform(-0.04, 0.04), CAB_NOM[1] + rng.uniform(-0.03, 0.03)])
+            cab_xy = np.array([CAB_NOM[0] + rng.uniform(-CAB_JITTER[0], CAB_JITTER[0]),
+                               CAB_NOM[1] + rng.uniform(-CAB_JITTER[1], CAB_JITTER[1])])
             cab = np.array([*cab_xy, self.table_z + CAB_Z])
             self.cabinet.set_world_pose(position=cab, orientation=np.array(CAB_QUAT))
             z = np.zeros(len(self.cabinet.dof_names))
@@ -349,20 +365,40 @@ class DuoSim:
             self.cube.set_angular_velocity(np.zeros(3))
             extra = dict(cube_xy=cube_xy, bowl_xy=self.bowl_xy.copy())
         q = np.zeros(len(self.names))
-        q[self.idx[arm]["arm"]], q[self.idx[other_arm(arm)]["arm"]] = self.home_q(arm), PARK
+        q[self.idx[arm]["arm"]], q[self.idx[other_arm(arm)]["arm"]] = self.home_q(arm), self.home_q(other_arm(arm))
         q[self._finger_idx] = FINGER_OPEN
         self.robot.set_joint_positions(q)
         self.robot.set_joint_velocities(np.zeros_like(q))
         self.robot.apply_action(ArticulationAction(joint_positions=q))
         for _ in range(240):
             self.world.step(render=False)
-        for _ in range(4):
-            self.world.step(render=True)
+        self.render_steps = self._render_until_static()
         return dict(arm=arm, seed=int(seed), **extra)
 
+    def _render_until_static(self, min_steps=4, max_steps=40, calm_needed=3, tol=0.5):
+        """Render the settled scene until no camera image changes any more (mean abs RGB change < tol for calm_needed
+        renders in a row). The camera outputs can lag the physics by several frames, more with several Isaac processes
+        on one GPU: with a fixed 4 render steps the first recorded frame of an episode was sometimes still the previous
+        episode's last one. Returns the render steps taken."""
+        prev, calm = None, 0
+        for k in range(1, max_steps + 1):
+            self.world.step(render=True)
+            if k < min_steps:
+                continue
+            cur = {n: np.asarray(c.get_rgba())[..., :3].astype(np.int16) for n, c in self.cams.items()}
+            same = prev is not None and all(cur[n].shape == prev[n].shape and cur[n].size and
+                                            np.abs(cur[n] - prev[n]).mean() < tol for n in cur)
+            calm = calm + 1 if same else 0
+            if calm >= calm_needed:
+                return k
+            prev = cur
+        print(f"WARNING: camera images still changing after {max_steps} render steps", flush=True)
+        return max_steps
+
     def target(self, arm, work8, rail=0.0):
-        """Full action vector: `work8` (7 joints + gripper) for the working arm, the other one parked (IDLE)."""
-        v = np.concatenate([work8, IDLE] if arm == "left" else [IDLE, work8])
+        """Full action vector: `work8` (7 joints + gripper) for the working arm, the other one held at its home (idle8)."""
+        idle = self.idle8(other_arm(arm))
+        v = np.concatenate([work8, idle] if arm == "left" else [idle, work8])
         return np.append(v, rail).astype(np.float32) if self.with_rail else v.astype(np.float32)
 
     # ---------- observe / act

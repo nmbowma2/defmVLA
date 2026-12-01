@@ -10,7 +10,7 @@
 Seeds: attempt k uses seed (--seed + k), which fixes the working arm and cube position, so the same seeds under
 "normal" and "low_contrast" give the same task layouts. Keep train and validation seed ranges disjoint
 (e.g. train 0.., val 100000..). Every attempt is logged in <out>/recording_log.jsonl; only successes are saved.
-The scripted demonstrator moves one arm (left or right, by seed) and parks the other.
+The scripted demonstrator moves one arm (left or right, by seed); the other holds its rest pose (sim/duo_env.py REST_RIGHT, mirrored).
 """
 import argparse
 import json

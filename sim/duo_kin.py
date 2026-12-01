@@ -14,6 +14,15 @@ DROID_HOME = (0, -0.628, 0, -2.513, 0, 1.885, 0.785)
 AXES = {"x": (1.0, 0, 0), "y": (0, 1.0, 0), "z": (0, 0, 1.0)}
 
 
+def mirror_q(q):
+    """Joint angles that put the other arm's hand at the mirror image (about the rail's xz plane) of this arm's hand.
+    The two arms are mirror images in the URDF, so q1, q3, q5 change sign and q7 -> pi/2 - q7: the hand sits -45 deg
+    about the flange, so mirroring the hand (finger closing axis, approach, D405 mount side) rather than the bare
+    flange needs the extra pi/2. Its own inverse, so it maps left -> right and right -> left."""
+    q = np.asarray(q, float)
+    return np.array([-q[0], q[1], -q[2], q[3], -q[4], q[5], np.pi / 2 - q[6]])
+
+
 def urdf_path(variant="actual"):
     return os.environ.get("DUO_URDF") or os.path.join(ROBOT_DIR, f"duo_{variant}.urdf")
 
