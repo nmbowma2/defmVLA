@@ -4,8 +4,8 @@ import math
 import numpy as np
 
 # Layout of the original rig (sim/cameras.yaml, narrow square crop). A rig file overrides entries in its `layout` section.
-# Left-arm side, the right side mirrors y. cube_range / bowl: metres; home z is the height above the table.
-LAYOUT = dict(cube_nom=[0.60, 0.12], cube_range=[0.04, 0.04], bowl_nom=[0.62, 0.30], home_nom=[0.42, 0.32, 0.30],
+# Left-arm side, the right side mirrors y. cube_range / bowl: metres.
+LAYOUT = dict(cube_nom=[0.60, 0.12], cube_range=[0.04, 0.04], bowl_nom=[0.62, 0.30],
               table_x=[0.18, 0.86], table_y=[-0.6, 0.6], mat_x=[0.18, 0.78], mat_y=[-0.29, 0.47])
 
 

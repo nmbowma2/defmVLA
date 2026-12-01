@@ -34,6 +34,21 @@ def test_arms_are_mirror_images_about_the_xz_plane():
     assert np.allclose(pr, pl * np.array([1, -1, 1]), atol=1e-6)
 
 
+def test_mirror_q_mirrors_the_whole_hand_and_is_its_own_inverse():
+    """The idle arm rests at mirror_q(home): TCP position, approach and finger closing axis are the mirror image of the
+    other hand's, not only the TCP position (q7 alone decides whether the hand is yawed 90 deg off)."""
+    from duo_kin import mirror_q
+    L, R = Arm("left"), Arm("right")
+    S = np.diag([1.0, -1.0, 1.0, 1.0])                                            # reflection y -> -y
+    for q in (np.array([0.072, -0.428, -0.395, -2.208, 0.589, 1.564, 0.464]),   # an IK pose over the table
+              np.array([0.3, -0.4, 0.2, -2.0, 0.1, 1.7, 0.5])):
+        HL, HR = L.hand.fk(q), R.hand.fk(mirror_q(q))
+        M = S @ HL @ S                                                            # mirrored left hand (a proper rotation)
+        assert np.allclose(HR[:3, 3], M[:3, 3], atol=1e-6)
+        assert np.allclose(HR[:3, :3], M[:3, :3], atol=1e-6)
+        assert np.allclose(mirror_q(mirror_q(q)), q)
+
+
 def test_upright_variant_differs_from_tilted():
     a, u = Arm("left", variant="actual"), Arm("left", variant="upright")
     q = np.array([0, -0.5, 0, -2.0, 0, 1.5, 0.7])
