@@ -99,8 +99,9 @@ def check_prefix_mask(mask, n_prefix):
     real_lang = m[0, lang]  # padding of the text is masked for everybody
     d = slice(A0, B0)
     assert m[:A0, d].all()  # RGB reads depth
-    assert m[d, :B0].all() and not m[d, lang].any() and not m[d, state].any()  # depth: RGB and itself, not language
-    assert not m[lang, d].any() and not m[state, d].any()  # language and state do not read depth
+    assert m[d, :B0].all() and (m[d, lang] == real_lang).all() and not m[d, state].any()  # depth: RGB, itself, language
+    assert m[lang, d][real_lang].all() and not m[lang, d][~real_lang].any()  # real words read depth, padding nothing
+    assert not m[state, d].any()  # state does not read depth
     assert m[:A0, :A0].all() and torch.equal(m[0, lang], real_lang) and not m[:state, state].any()  # the rest is stock
     assert m[state, :A0].all() and m[state, state]
 
@@ -254,7 +255,7 @@ def test_dropout_and_attention_share(policy, pre):
     finally:
         policy.config.depth_dropout = 0.0
     s = policy.attention_to_depth(b)
-    assert set(s) == {"attn_action", "attn_rgb", "attn_uniform"} and all(0 < v < 1 for v in s.values())
+    assert set(s) == {"attn_action", "attn_rgb", "attn_language", "attn_uniform"} and all(0 < v < 1 for v in s.values())
     assert 0.2 < s["attn_uniform"] < 0.35  # 64 of ~200 tokens
     assert policy.model._probe is None and policy.model._layout is None
 

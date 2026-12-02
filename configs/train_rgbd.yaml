@@ -16,8 +16,8 @@ model:
   defm_input_size: 448                        # 448 / 14 = 32 x 32 patches = 4 x 4 per SmolVLA image token
   depth_pool: unshuffle                       # unshuffle (keeps 4 x 4 detail) | avg
   depth_hidden: 1024
-  depth_readers: [rgb, action]                # token groups that may attend to depth: rgb, language, state, action
-  depth_reads: [rgb, depth]                   # what depth tokens may attend to: rgb, depth, language
+  depth_readers: [rgb, language, action]      # token groups that may attend to depth: rgb, language, state, action
+  depth_reads: [rgb, depth, language]         # what depth tokens may attend to: rgb, depth, language
   depth_max_m: 0.0                            # 0 = no clamp (raw sensor depth). > 0 clamps far depth to that many metres.
   depth_dropout: 0.25                         # 0 = always use depth
   depth_noise_m: 0.0                          # e.g. 0.002 to mimic sensor noise

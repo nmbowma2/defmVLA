@@ -13,17 +13,33 @@ depth (same camera) -> DeFM ViT-S/14 @448 (frozen) -> 8x8x6144 -> LayerNorm -> M
 | reads ->     | RGB | depth | language | state | action |
 |---|---|---|---|---|---|
 | **RGB**      | x | x | x |   |   |
-| **depth**    | x | x |   |   |   |
-| **language** | x |   | x |   |   |
+| **depth**    | x | x | x |   |   |
+| **language** | x | x | x |   |   |
 | **state**    | x |   | x | x |   |
 | **action**   | x | x | x | x | as stock |
 
-`model.depth_readers` (default `[rgb, action]`) sets who reads depth, `model.depth_reads` (default `[rgb, depth]`) what depth
-reads; language and state still get depth indirectly, through
-RGB tokens that have read it. A depth token has the position id of its RGB token; invalid (wrist outside 7-50 cm) and dropped
+`model.depth_readers` (default `[rgb, language, action]`) sets who reads depth, `model.depth_reads` (default
+`[rgb, depth, language]`) what depth reads: language and depth attend to each other both ways, so the instruction can pick
+out what in the depth matters for the task. State gets depth only indirectly, through tokens that have read it. A depth token has the position id of its RGB token; invalid (wrist outside 7-50 cm) and dropped
 depth is masked for everybody, so with all depth masked the policy is the RGB policy. `train_log.jsonl` logs
-`val_loss_no_depth` (same weights without depth tokens) and the share of attention on depth tokens (`attn_action`, `attn_rgb`;
+`val_loss_no_depth` (same weights without depth tokens) and the share of attention on depth tokens (`attn_action`, `attn_rgb`, `attn_language`;
 `attn_uniform` = the share if attention were spread evenly).
+
+## Generalist pipeline
+
+`scripts/run_pipeline.sh` trains ONE RGB and ONE RGB-D policy on all listed tasks at once (each episode carries its
+instruction, e.g. "left arm: open the bottom drawer of the cabinet"), then evaluates both on every task, normal and
+zero-shot low contrast, on the same seeds:
+
+```bash
+export OMNI_KIT_ACCEPT_EULA=YES      # your decision
+GPU=0 SCENARIOS="pick_place_camo open_drawer" bash scripts/run_pipeline.sh 2>&1 | tee -a logs/pipeline.log
+```
+
+Full-resolution rig by default, 100 training demos per task, the final checkpoint is evaluated (`CK_RULE=last`). Models in
+`runs/generalist_dtok_{rgb,rgbd}`, closed-loop results in `results/closed_generalist_dtok_<model>_<task>_<condition>.json`,
+summary (per task: success, paired RGB-D vs RGB McNemar overall and per arm, offline error with depth on / off) in
+`results/summary_generalist_dtok.txt` (`scripts/pipeline_summary.py`). `SCENARIO=<one task>` is a single-task run.
 
 ## The two design questions
 
@@ -229,10 +245,11 @@ low-contrast rendering.
 
 ## What has been run
 
-This fork (depth tokens), locally on an RTX 4090: 58 tests pass (`tests/test_depth_attention.py` plus the updated earlier
+This fork (depth tokens), locally on an RTX 4090: 62 tests pass (`tests/test_depth_attention.py` plus the updated earlier
 ones); 40 training steps on synthetic data with the pipeline recipe, merge, offline eval (depth on / off), serve self-test
-and a client round trip; peak 16.4 GB at batch 32 with 3 RGB + 3 depth cameras at full resolution. Not run yet: Isaac,
-real training.
+and a client round trip; peak 16.4 GB at batch 32 with 3 RGB + 3 depth cameras at full resolution. The generalist pipeline's
+training and evaluation stages on two synthetic tasks (one RGB and one RGB-D model, final checkpoint, per-task offline eval,
+summary). Not run locally: Isaac (recording, closed loop).
 
 The list below is from the gated-fusion design on `main`; statements about the gate or residual do not apply to this fork.
 

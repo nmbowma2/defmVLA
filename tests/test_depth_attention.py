@@ -293,11 +293,11 @@ def audit(policy, batch, depth_keys):
 
 def test_every_attention_call_matches_the_table(default):
     p, pre = default
-    assert p.config.depth_reads == ["rgb", "depth"] and p.config.depth_readers == ["rgb", "action"]  # the design
+    assert p.config.depth_reads == ["rgb", "depth", "language"] and p.config.depth_readers == ["rgb", "language", "action"]  # the design
     audit(p, preprocess(pre, raw(), DEV), ("front",))
 
 
-@pytest.mark.parametrize("readers", [[], ["action"], ["rgb", "language", "state", "action"]])
+@pytest.mark.parametrize("readers", [[], ["action"], ["rgb", "action"], ["rgb", "language", "state", "action"]])
 def test_every_attention_call_matches_the_table_for_other_readers(readers):
     p, pre = build(readers=readers)
     audit(p, preprocess(pre, raw(), DEV), ("front",))
@@ -305,7 +305,7 @@ def test_every_attention_call_matches_the_table_for_other_readers(readers):
     free()
 
 
-@pytest.mark.parametrize("sources", [["rgb", "depth", "language"], ["depth"]])
+@pytest.mark.parametrize("sources", [["rgb", "depth"], ["depth"]])
 def test_every_attention_call_matches_the_table_for_other_depth_sources(sources):
     p, pre = build(sources=sources)
     audit(p, preprocess(pre, raw(), DEV), ("front",))
@@ -350,11 +350,18 @@ def test_two_depth_cameras_and_dropout_drop_whole_samples():
 
 
 # ------------------------------------------------------------------------------------------------ 2. behaviour
-def test_depth_reaches_exactly_whom_it_should_layer_by_layer(default):
-    """Change only the depth values (same validity). At layer 0 language and state must not move at all and must equal
-    the policy without depth; RGB must move. From layer 1 on, language moves too: it reads RGB tokens that read depth.
-    That indirect path is part of the design (RGB reads depth); this test pins it down so nobody assumes otherwise."""
-    p, pre = default
+def _policy(default, **kw):
+    """The shared default policy, or a freshly built one for another setting (caller frees it)."""
+    return (default, False) if not kw else (build(**kw), True)
+
+
+@pytest.mark.parametrize("readers", [None, ["rgb", "action"]], ids=["default", "language_does_not_read_depth"])
+def test_depth_reaches_exactly_whom_it_should_layer_by_layer(default, readers):
+    """Change only the depth values (same validity). At layer 0: RGB moves; language moves exactly when it reads depth (the
+    default), otherwise it equals the policy without depth; state never reads depth, so it equals the no-depth policy.
+    From layer 1 on language moves in both settings (indirectly, through RGB tokens that read depth), and so does state."""
+    (p, pre), fresh = _policy(default, **({} if readers is None else {"readers": readers}))
+    lang_reads = "language" in p.config.depth_readers
     b1, b2 = preprocess(pre, raw(), DEV), preprocess(pre, raw(scale=0.8), DEV)
     r1, r2 = prefix_residuals(p, b1), prefix_residuals(p, b2)
     p.config.use_depth = False
@@ -369,12 +376,14 @@ def test_depth_reaches_exactly_whom_it_should_layer_by_layer(default):
     lang_d = torch.stack([d12[l, :2][:, lang][words[:2]].max() for l in range(len(r1))])
     print("max change of language tokens per layer when depth changes:", [f"{x:.2e}" for x in lang_d.tolist()])
     for s in (0, 1):
-        assert d12[0, s, lang][words[s]].max() == 0 and d12[0, s, state].max() == 0, "layer 0: language / state read depth"
+        assert d12[0, s, state].max() == 0, "layer 0: state reads depth"
+        moved = d12[0, s, lang][words[s]].max()
+        assert (moved > 1e-3) if lang_reads else (moved == 0), f"layer 0: language change {float(moved)} (reads depth: {lang_reads})"
         assert d12[0, s, :a].max() > 1e-3, "layer 0: RGB does not react to depth"
-        assert (lang_d[1:] > 1e-4).all(), "expected the indirect path depth -> RGB -> language from layer 1 on"
-    # language / state at layer 0 are exactly the no-depth policy's (so their positions are unchanged too)
+    assert (lang_d[1:] > 1e-4).all(), "expected depth to reach language at every later layer"
+    # at layer 0 the rows that do not read depth are exactly the no-depth policy's (so their positions are unchanged too)
     nd = without_depth_rows(r1, N)
-    rows = torch.cat([torch.zeros(3, a, dtype=torch.bool), words, torch.ones(3, 1, dtype=torch.bool)], 1)
+    rows = torch.cat([torch.zeros(3, a, dtype=torch.bool), words & (not lang_reads), torch.ones(3, 1, dtype=torch.bool)], 1)
     err = rel_err(nd[:1], r0[:1], rows)
     assert err < 1e-6, err
     # sample 2 has no valid depth: every token at every layer is the no-depth policy's
@@ -382,12 +391,17 @@ def test_depth_reaches_exactly_whom_it_should_layer_by_layer(default):
     err = rel_err(nd[:, 2:], r0[:, 2:], rows2[None])
     assert err < 1e-5, err
     assert d12[:, 2].max() == 0
+    if fresh:
+        del p
+        free()
 
 
-def test_depth_does_not_read_language(default):
-    """Change only the task text. At layer 0 the depth tokens must not move (RGB does: it reads language). From layer 1 on
-    depth moves too, through the RGB tokens it reads; that indirect path is allowed."""
-    p, pre = default
+@pytest.mark.parametrize("sources", [None, ["rgb", "depth"]], ids=["default", "depth_does_not_read_language"])
+def test_depth_reads_language_exactly_when_configured(default, sources):
+    """Change only the task text. At layer 0 the depth tokens move exactly when they read language (the default); otherwise
+    they move only from layer 1 on, through the RGB tokens they read. RGB moves at layer 0 in both (it reads language)."""
+    (p, pre), fresh = _policy(default, **({} if sources is None else {"sources": sources}))
+    reads = "language" in p.config.depth_reads
     rb = raw()
     other = {**rb, "task": ["close the drawer", "put the red block in the bin on the right", "stop"]}
     b1, b2 = preprocess(pre, rb, DEV), preprocess(pre, other, DEV)
@@ -397,9 +411,13 @@ def test_depth_does_not_read_language(default):
     valid = p.depth_tokens(b1)[1][1].cpu()
     d = (r1 - r2).abs()
     for s in (0, 1):
-        assert d[0, s, a:a + N][valid[s]].max() == 0, "layer 0: depth reads language"
+        moved = d[0, s, a:a + N][valid[s]].max()
+        assert (moved > 1e-3) if reads else (moved == 0), f"layer 0: depth change {float(moved)} (reads language: {reads})"
         assert d[0, s, :a].max() > 1e-3, "layer 0: RGB does not react to the text"
-        assert d[1, s, a:a + N][valid[s]].max() > 0, "expected the indirect path language -> RGB -> depth from layer 1 on"
+        assert d[1, s, a:a + N][valid[s]].max() > 0, "expected the text to reach depth by layer 1"
+    if fresh:
+        del p
+        free()
 
 
 def test_when_nobody_reads_depth_it_is_the_policy_without_depth():

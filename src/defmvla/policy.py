@@ -11,8 +11,8 @@ Who reads whom (rows = the token that attends; x = allowed). `depth_readers` set
 depth row:
                 RGB   depth  language  state  action
     RGB          x      x       x
-    depth        x      x
-    language     x              x
+    depth        x      x       x
+    language     x      x       x
     state        x              x        x
     action       x      x       x        x      x      (action -> action / state as in stock SmolVLA)
 Depth that is invalid or dropped is masked out of every column, so it cannot influence anything.
@@ -71,10 +71,11 @@ class DepthSmolVLAConfig(SmolVLAConfig):
     depth_pool: str = "unshuffle"  # "unshuffle" | "avg"
     depth_hidden: int = 1024
     depth_max_m: float = 0.0  # > 0: clamp depth to this range before DeFM (keeps DeFM's per-image channel stable)
-    # Which groups of tokens may attend to depth tokens (depth always reads depth, RGB and language).
-    depth_readers: list[str] = field(default_factory=lambda: ["rgb", "action"])
-    # Which groups depth tokens may attend to. Not language: depth stays a pure geometry stream (RGB + depth only).
-    depth_reads: list[str] = field(default_factory=lambda: ["rgb", "depth"])
+    # Which groups of tokens may attend to depth tokens. State does not (stock: state reads only the prefix images / text).
+    depth_readers: list[str] = field(default_factory=lambda: ["rgb", "language", "action"])
+    # Which groups depth tokens may attend to. With language both ways, the instruction can pick out what in the depth
+    # matters for the task (cube vs drawer handle) and the words can carry geometry.
+    depth_reads: list[str] = field(default_factory=lambda: ["rgb", "depth", "language"])
     depth_dropout: float = 0.25  # training: mask all depth tokens of a sample with this probability
     depth_noise_m: float = 0.0  # training: Gaussian noise (std, metres) on valid depth pixels
 
@@ -275,10 +276,8 @@ class DepthSmolVLAPolicy(SmolVLAPolicy):
     def _probe_attention(self, mask, head_dim, q, k):
         lay, probe = self.model._layout, self.model._probe
         a, b, end, rows, cols = lay["a"], lay["b"], lay["prefix"], q.shape[1], k.shape[1]
-        if rows > end:
-            pick = {"rgb": slice(0, a)}  # joint self-attention; the action rows also see each other, so only RGB is logged
-        elif rows == end:
-            pick = {"rgb": slice(0, a)}
+        if rows >= end:  # prefix (+ joint self-attention, whose action rows also see each other: not logged here)
+            pick = {"rgb": slice(0, a), "language": slice(b, lay["lang_end"])}
         elif cols == end:
             pick = {"action": slice(0, rows)}  # expert cross-attention over the prefix
         else:
@@ -288,12 +287,15 @@ class DepthSmolVLAPolicy(SmolVLAPolicy):
         w = torch.matmul(q.float().transpose(1, 2), kk.transpose(2, 3)) * head_dim**-0.5
         w = torch.where(mask[:, None], w, torch.finfo(w.dtype).min).softmax(-1)
         for name, r in pick.items():
-            probe.setdefault(name, []).append(float(w[:, :, r, a:b].sum(-1).mean()))
+            share = w[:, :, r, a:b].sum(-1)  # (B, heads, rows)
+            real = mask[:, r].any(-1)[:, None].expand_as(share)  # rows that attend to anything (not padded text)
+            if real.any():
+                probe.setdefault(name, []).append(float(share[real].mean()))
 
     @torch.no_grad()
     def attention_to_depth(self, batch, **kw) -> dict[str, float]:
-        """Share of attention that lands on depth tokens in one pass: of the action tokens' cross-attention and of the RGB
-        tokens. `attn_uniform` = share if all valid prefix tokens were attended equally. High attention is not proof of use
+        """Share of attention that lands on depth tokens in one pass: of the action tokens' cross-attention, of the RGB tokens
+        and of the (real, unpadded) language tokens. `attn_uniform` = share if all valid prefix tokens were attended equally. High attention is not proof of use
         (the depth on / off error is), but a share near zero means depth is ignored."""
         m = self.model
         if not self.config.use_depth:

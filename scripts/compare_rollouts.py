@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Paired (same-seed) comparison of the closed-loop results written by run_pipeline.sh and run_ablation.sh.
 
-  python scripts/compare_rollouts.py open_drawer_vlmlora low_contrast
+  python scripts/compare_rollouts.py generalist_dtok open_drawer low_contrast      (EXP TASK [CONDITIONS])
 """
 import json
 import os
@@ -22,12 +22,12 @@ def mcnemar(a, b):
 
 
 def main():
-    exp, conds = sys.argv[1], sys.argv[2:] or ["low_contrast"]
+    exp, task, conds = sys.argv[1], sys.argv[2], sys.argv[3:] or ["low_contrast"]
     for c in conds:
-        print(f"== {exp} {c}")
+        print(f"== {exp} {task} {c}")
         ok = {}
         for m in ("rgb", "rgb_same", "rgbd", "rgbd_repeat", "rgbd_off"):
-            f = f"results/closed_{exp}_{m}_{c}.json"
+            f = f"results/closed_{exp}_{m}_{task}_{c}.json"
             if not os.path.exists(f):
                 print(f"{m:12s} missing")
                 continue
