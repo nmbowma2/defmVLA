@@ -21,7 +21,7 @@ EVAL_EPS=${EVAL_EPS:-40}; case "$EXP" in *_square|*_vlmlora) RIG=${RIG:-square} 
 [ "$RIG" = full ] && RIG_ARGS=(--cameras-yaml sim/cameras_full.yaml --square 0)
 PORT=${PORT:-6041}
 [ "${#TASKS[@]}" -gt 0 ] || { echo "set SCENARIOS=\"<tasks>\""; exit 2; }
-for t in "${TASKS[@]}"; do case "$t" in pick_place|pick_place_camo|open_drawer) ;; *) echo "unknown task '$t'"; exit 2 ;; esac; done
+for t in "${TASKS[@]}"; do case "$t" in pick_place|pick_place_camo|open_drawer|open_drawer_bar|open_drawer_knob|pick_place_wall|pick_largest) ;; *) echo "unknown task '$t'"; exit 2 ;; esac; done
 [[ "$GPU" =~ ^[0-9]+$ ]] || { echo "set GPU=<number>"; exit 2; }
 [ "${OMNI_KIT_ACCEPT_EULA:-}" = YES ] || { echo "Set OMNI_KIT_ACCEPT_EULA=YES yourself first (NVIDIA Omniverse EULA)."; exit 2; }
 for r in $RUNS; do case $r in rgbd_off|rgb_same|rgbd_repeat) ;; *) echo "unknown run '$r'"; exit 2 ;; esac; done

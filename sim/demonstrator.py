@@ -13,13 +13,28 @@ class Demonstrator:
         self.sim, self.grasp_z, self.close_along = sim, grasp_z, close_along
         self.pre_z, self.carry_z, self.release_z, self.hold = pre_z, carry_z, release_z, hold
 
+    CLEAR_MARGIN = 0.09      # carry: TCP this far above the top of the tallest obstacle (the carried cube hangs <= 5.2 cm)
+
     def waypoints(self, info):
-        """[((x, y, z) TCP target, gripper target, steps)] and the IK options for them."""
+        """[((x, y, z) TCP target, gripper target, steps)] and the IK options for them.
+        Optional info (pick_place_wall / pick_largest): lift = height of the target's support above the table, size_ratio =
+        its size / the standard cube's (grasp height scales with it), clear = top of the tallest obstacle above the table
+        (the carry height follows it, so the lift shows the obstacle's height; with it, the move to the bowl passes a
+        midpoint at carry height, as joint interpolation can sag between two far waypoints)."""
         (cx, cy), (bx, by), z0 = info["cube_xy"], info["bowl_xy"], self.sim.table_z
-        pre, grasp, carry, release = (z0 + z for z in (self.pre_z, self.grasp_z, self.carry_z, self.release_z))
+        grasp = z0 + info.get("lift", 0.0) + self.grasp_z * info.get("size_ratio", 1.0)
+        pre = max(z0 + self.pre_z, grasp + self.pre_z - self.grasp_z)
+        release = z0 + self.release_z
+        if "clear" in info:
+            carry = z0 + max(info["clear"] + self.CLEAR_MARGIN, self.release_z)
+            mx, my = (cx + bx) / 2, (cy + by) / 2
+            move = [((mx, my, carry), 1, 18), ((bx, by, carry), 1, 18)]
+        else:
+            carry = z0 + self.carry_z
+            move = [((bx, by, carry), 1, 35)]
         pts = [((cx, cy, pre), 0, 30), ((cx, cy, grasp), 0, 25), ((cx, cy, grasp), 1, self.hold),
-               ((cx, cy, carry), 1, 25), ((bx, by, carry), 1, 35), ((bx, by, release), 1, 15),
-               ((bx, by, release), 0, 15), ((bx, by, carry), 0, 20)]
+               ((cx, cy, carry), 1, 25), *move, ((bx, by, release), 1, 15),
+               ((bx, by, release), 0, 15), ((bx, by, max(carry, z0 + self.carry_z)), 0, 20)]
         return pts, dict(close_along=self.close_along)
 
     def plan(self, info):
@@ -65,7 +80,8 @@ class DrawerDemonstrator(Demonstrator):
 
     def waypoints(self, info):
         hx, hy, hz = info["handle"]
-        y = hy + (self.side_off if info["arm"] == "left" else -self.side_off)
+        side_off = info.get("side_off", self.side_off)          # the scenario's own (duo_env.HANDLES), e.g. 0 for a knob
+        y = hy + (side_off if info["arm"] == "left" else -side_off)
         gx = hx + self.inset
         pts = [((gx - self.pre, y, hz), 0, 40), ((gx, y, hz), 0, 25), ((gx, y, hz), 1, self.hold)]
         pts += [((gx - self.pull * i / self.steps, y, hz), 1, 10) for i in range(1, self.steps + 1)]

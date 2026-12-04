@@ -14,7 +14,7 @@
 # What is trained: ONLY normal-condition data. The low_contrast recordings are a small VALIDATION set (offline diagnostic);
 # they never enter training. Low contrast is tested zero-shot in closed loop.
 # Settings (environment variables; defaults in brackets):
-#   SCENARIOS (required) one or more of pick_place | pick_place_camo | open_drawer, space-separated; every task is recorded,
+#   SCENARIOS (required) one or more of pick_place | pick_place_camo | open_drawer | open_drawer_bar | open_drawer_knob | pick_place_wall | pick_largest, space-separated; every task is recorded,
 #     the models train on all of them at once. SCENARIO=<one> still works (= a single-task run).
 #   RIG [full] full = calibrated 1280x720 frames stored uncropped (wrist depth 7-50 cm, rest invalid), each encoder gets its
 #     own letterboxed resize; square = the earlier 640x480 rig cropped to squares. Data: data/<task>_full_* (square: data/<task>_*)
@@ -41,9 +41,9 @@ ISAAC_ENV=${ISAAC_ENV:-defmvla-isaac}; TRAIN_ENV=${TRAIN_ENV:-defmvla}; GPU=${GP
 WORKERS=${WORKERS:-4}; EPS=${EPS:-25}; VAL_WORKERS=${VAL_WORKERS:-2}; VAL_EPS=${VAL_EPS:-10}; LC_VAL_EPS=${LC_VAL_EPS:-5}
 STEPS=${STEPS:-10000}; SAVE_EVERY=${SAVE_EVERY:-2000}; EVAL_EPS=${EVAL_EPS:-40}; PORT=${PORT:-6040}
 read -ra TASKS <<< "${SCENARIOS:-${SCENARIO:-}}"
-[ "${#TASKS[@]}" -gt 0 ] || { echo "set SCENARIOS=\"pick_place_camo open_drawer\" (one or more of pick_place pick_place_camo open_drawer)"; exit 2; }
-for t in "${TASKS[@]}"; do case "$t" in pick_place|pick_place_camo|open_drawer) ;;
-  *) echo "unknown task '$t' (pick_place | pick_place_camo | open_drawer)"; exit 2 ;; esac; done
+[ "${#TASKS[@]}" -gt 0 ] || { echo "set SCENARIOS=\"pick_place_camo open_drawer\" (one or more of pick_place pick_place_camo open_drawer open_drawer_bar open_drawer_knob pick_place_wall pick_largest)"; exit 2; }
+for t in "${TASKS[@]}"; do case "$t" in pick_place|pick_place_camo|open_drawer|open_drawer_bar|open_drawer_knob|pick_place_wall|pick_largest) ;;
+  *) echo "unknown task '$t' (pick_place | pick_place_camo | open_drawer | open_drawer_bar | open_drawer_knob | pick_place_wall | pick_largest)"; exit 2 ;; esac; done
 [ "$(printf '%s\n' "${TASKS[@]}" | sort -u | wc -l)" = "${#TASKS[@]}" ] || { echo "a task is listed twice: ${TASKS[*]}"; exit 2; }
 BASE=generalist; [ "${#TASKS[@]}" = 1 ] && BASE=${TASKS[0]}
 RIG=${RIG:-full}

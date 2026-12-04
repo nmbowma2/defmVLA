@@ -30,7 +30,7 @@ ap.add_argument("--arm", default="balanced", choices=["balanced", "left", "right
 ap.add_argument("--arm-start", default="left", choices=["left", "right"],
                 help="balanced: arm of the first saved episode (collect_parallel.sh alternates it per worker)")
 ap.add_argument("--square", type=int, default=640, help="centre-crop + resize to this size; 0 = full frames (same value for recording and evaluation)")
-ap.add_argument("--scenario", default="pick_place", choices=["pick_place", "pick_place_camo", "open_drawer"])
+ap.add_argument("--scenario", default="pick_place", choices=["pick_place", "pick_place_camo", "open_drawer", "open_drawer_bar", "open_drawer_knob", "pick_place_wall", "pick_largest"])
 ap.add_argument("--task", default=None, help="language instruction (default: the scenario's, see sim/duo_env.py SCENARIOS)")
 ap.add_argument("--cameras-yaml", default=None)
 ap.add_argument("--with-rail", action="store_true", help="add the rail position as a 17th state / action entry (held at 0)")
@@ -50,7 +50,7 @@ from duo_env import CAMS, DuoSim
 
 sim = DuoSim(variant=a.variant, condition=a.condition, cameras_yaml=a.cameras_yaml, with_rail=a.with_rail, scenario=a.scenario)
 a.task = a.task or sim.task
-demo = (DrawerDemonstrator(sim) if a.scenario == "open_drawer"
+demo = (DrawerDemonstrator(sim) if a.scenario.startswith("open_drawer")
         else Demonstrator(sim, grasp_z=a.grasp_z, close_along=a.close_along))
 w = EpisodeWriter(a.out, cameras=CAMS, depth_cameras=CAMS, fps=sim.fps, square=a.square or None)
 sim.dump_camera_json(a.out, a.square)

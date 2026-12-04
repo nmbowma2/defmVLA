@@ -1,6 +1,7 @@
 """Measure the scripted demonstrator's success rate (no images saved) for several settings.
 
     python sim/tune_demo.py --seeds 8 --configs y:0.065 y:0.05 x:0.05      # close_along:grasp_z
+    python sim/tune_demo.py --scenario pick_largest --cameras-yaml sim/cameras_full.yaml --seeds 10 --configs x:0.05
 """
 import argparse
 import time
@@ -12,6 +13,8 @@ ap.add_argument("--configs", nargs="+", default=["y:0.05"])
 ap.add_argument("--variant", default="actual", choices=["actual", "upright"])
 ap.add_argument("--condition", default="normal")
 ap.add_argument("--arms", nargs="+", default=["left", "right"])
+ap.add_argument("--scenario", default="pick_place")
+ap.add_argument("--cameras-yaml", default=None, help="pick_largest places its cubes from the front camera: use the rig you record with")
 a = ap.parse_args()
 
 from runner import start_app
@@ -20,7 +23,7 @@ app = start_app(640, 480)
 from demonstrator import Demonstrator
 from duo_env import DuoSim
 
-sim = DuoSim(variant=a.variant, condition=a.condition)
+sim = DuoSim(variant=a.variant, condition=a.condition, scenario=a.scenario, cameras_yaml=a.cameras_yaml)
 for cfg in a.configs:
     ca, gz = cfg.split(":")
     demo = Demonstrator(sim, grasp_z=float(gz), close_along=ca)
