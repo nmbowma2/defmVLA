@@ -5,6 +5,7 @@ data:
   val_roots: [data/normal_val]
   cameras: null                               # null = every RGB camera in the dataset
   depth_cameras: null                         # null = every depth camera in the dataset (each must be an RGB camera)
+  balance_arms: true                          # sample left- and right-arm frames equally within each task
 
 model:
   init_from: lerobot/smolvla_base             # or the RGB-only run's checkpoint, to warm-start from it

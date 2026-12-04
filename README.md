@@ -119,8 +119,15 @@ slider (+-0.5 m) is held at 0 (`--with-rail` makes it a 17th state / action entr
 
 State and action (16): `[left q1..q7, left gripper, right q1..q7, right gripper]`, joint positions, gripper 0 open .. 1 closed;
 action = absolute joint-position target at 15 Hz. Task (both conditions): "pick up the cube and place it in the bowl", with the
-arm on the cube's side (left / right by seed) doing it. Seeds fix the layout: use **train 0.., validation 1,000,000..,
+arm on the cube's side doing it. Seeds fix the layout: use **train 0.., validation 1,000,000..,
 closed-loop eval 2,000,000..** and the same seeds under `normal` and `low_contrast`.
+
+Arms are split equally everywhere (`sim/arms.py`). A seed's parity fixes its arm (even = left, odd = right), so 40
+consecutive eval seeds give 20 left / 20 right for every model, and a replayed seed (videos) gets the same arm.
+`record_duo.py --arm balanced` (the default) alternates the *saved* episodes left / right and retries a failure on the
+same arm, so failures can't tilt the split; `collect_parallel.sh` starts even workers on the left and odd ones on the right.
+Training draws both arms of every task equally (`data.balance_arms: true`, a weighted sampler; `runs/<run>/train_config.json`
+lists the episodes per task and arm).
 
 ```bash
 python sim/record_duo.py --out data/normal_train --episodes 50 --seed 0                       # Isaac env

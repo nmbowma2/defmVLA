@@ -23,12 +23,13 @@ import time
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
-from defmvla.data import DEPTH_KEY, RGB_KEY, check_roots, fit_stats, load_low_dim, make_dataset  # noqa: E402
+from defmvla.data import DEPTH_KEY, RGB_KEY, arm_balance_weights, arm_counts, check_roots, fit_stats, load_low_dim, make_dataset  # noqa: E402
 from defmvla.runtime import load_config, make_features, make_processors, preprocess, save_checkpoint  # noqa: E402
 
 DEFAULTS = {
     "data": {"train_roots": [], "val_roots": [], "cameras": None, "depth_cameras": None,
-             "arm_prompt": False},   # True: task text "<left|right> arm: ..." (which arm moves is read from the data)
+             "arm_prompt": False,     # True: task text "<left|right> arm: ..." (which arm moves is read from the data)
+             "balance_arms": True},   # sample left- and right-arm frames equally within each task (data.arm_balance_weights)
     "model": {"init_from": "lerobot/smolvla_base", "use_depth": True, "horizon": 50, "n_action_steps": 50,
               "defm_variant": "defm_vit_s14", "defm_weights_path": None, "defm_input_size": 448,
               "depth_pool": "unshuffle", "depth_hidden": 1024, "depth_max_m": 0.0, "depth_readers": ["rgb", "language", "action"], "depth_reads": ["rgb", "depth", "language"], "depth_dropout": 0.25,
@@ -96,8 +97,9 @@ def main(argv=None):
     stats = fit_stats(train_eps)
     report = {"config": cfg, "cameras": cameras, "depth_cameras": depth_cameras, "image_hw": meta["image_hw"],
               "state_dim": meta["state_dim"], "action_dim": meta["action_dim"], "fps": meta["fps"],
-              "train": {"episodes": len(train_eps), "frames": sum(len(e["state"]) for e in train_eps)},
-              "val": {"episodes": len(val_eps), "frames": sum(len(e["state"]) for e in val_eps)},
+              "train": {"episodes": len(train_eps), "frames": sum(len(e["state"]) for e in train_eps), "arms": arm_counts(train_eps),
+                        "balance_arms": D["balance_arms"]},
+              "val": {"episodes": len(val_eps), "frames": sum(len(e["state"]) for e in val_eps), "arms": arm_counts(val_eps)},
               "effective_batch": T["batch_size"] * T["grad_accum"],
               "action_std": np.round(stats["action"]["std"], 4).tolist()}
     print(json.dumps(report, indent=1, default=str))
@@ -149,7 +151,12 @@ def main(argv=None):
     sizes = (policy.config.resize_imgs_with_padding[0], M["defm_input_size"]) if M["native_resize"] else (0, 0)
     ds = make_dataset(train_eps, M["horizon"], cameras, depth_cameras, *sizes)
     g = torch.Generator().manual_seed(T["seed"])
-    loader = torch.utils.data.DataLoader(ds, batch_size=T["batch_size"], shuffle=True, drop_last=True, generator=g,
+    sampler = None
+    if D["balance_arms"]:  # with replacement: each epoch-sized draw has left / right equal within every task
+        sampler = torch.utils.data.WeightedRandomSampler(torch.as_tensor(arm_balance_weights(train_eps)), num_samples=len(ds),
+                                                         replacement=True, generator=g)
+    loader = torch.utils.data.DataLoader(ds, batch_size=T["batch_size"], shuffle=sampler is None, sampler=sampler,
+                                         drop_last=True, generator=g,
                                          num_workers=T["num_workers"], persistent_workers=T["num_workers"] > 0,
                                          pin_memory=dev.type == "cuda")
     val_loader, val_gen = None, torch.Generator()

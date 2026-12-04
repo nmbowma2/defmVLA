@@ -5,6 +5,7 @@ data:
   val_roots: [data/normal_val]
   cameras: null
   depth_cameras: null
+  balance_arms: true                          # sample left- and right-arm frames equally within each task
 
 model:
   init_from: lerobot/smolvla_base

@@ -47,11 +47,37 @@ def load_low_dim(roots: Sequence[str], arm_prompt: bool = False) -> List[Dict]:
             with open(os.path.join(d, "task.txt")) as fh:
                 task = fh.read().strip()
             state = z["state"].astype(np.float32)
+            arm = working_arm(state)
             eps.append({"dir": d, "state": state, "action": z["action"].astype(np.float32),
-                        "task": arm_task(task, state) if arm_prompt else task, "root": root})
+                        "task": f"{arm} arm: {task}" if arm_prompt else task, "base_task": task, "arm": arm, "root": root})
     if not eps:
         raise FileNotFoundError(f"no episodes under {list(roots)}")
     return eps
+
+
+def arm_counts(episodes: List[Dict]) -> Dict[str, Dict[str, int]]:
+    """{task: {arm: episodes}}."""
+    out: Dict[str, Dict[str, int]] = {}
+    for e in episodes:
+        c = out.setdefault(e["base_task"], {"left": 0, "right": 0})
+        c[e["arm"]] += 1
+    return out
+
+
+def arm_balance_weights(episodes: List[Dict]) -> np.ndarray:
+    """One sampling weight per frame, in EpisodeDataset.index order, such that within every task the left-arm and the
+    right-arm frames are drawn equally often (each arm gets half of the task's frames' share), whatever the number or length
+    of each arm's episodes. Tasks keep their share of the data; a task with one arm only keeps uniform weights."""
+    lengths = np.array([len(e["state"]) for e in episodes])
+    frames: Dict[tuple, int] = {}
+    for e, n in zip(episodes, lengths):
+        frames[(e["base_task"], e["arm"])] = frames.get((e["base_task"], e["arm"]), 0) + n
+    w = []
+    for e, n in zip(episodes, lengths):
+        arms = [k for k in frames if k[0] == e["base_task"]]
+        task_frames = sum(frames[k] for k in arms)
+        w.append(np.full(n, task_frames / len(arms) / frames[(e["base_task"], e["arm"])], dtype=np.float64))
+    return np.concatenate(w)
 
 
 def fit_stats(episodes: List[Dict]) -> Dict[str, Dict[str, np.ndarray]]:

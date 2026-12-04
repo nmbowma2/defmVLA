@@ -7,10 +7,12 @@
 `python` = the Isaac Sim environment (conda or venv) with `pip install --no-deps -e <defmVLA>` done, and
 `python sim/build_usd.py` run once on this machine. See sim/duo_env.py for the state / action layout.
 
-Seeds: attempt k uses seed (--seed + k), which fixes the working arm and cube position, so the same seeds under
-"normal" and "low_contrast" give the same task layouts. Keep train and validation seed ranges disjoint
-(e.g. train 0.., val 100000..). Every attempt is logged in <out>/recording_log.jsonl; only successes are saved.
-The scripted demonstrator moves one arm (left or right, by seed); the other holds its rest pose (sim/duo_env.py REST_RIGHT, mirrored).
+Seeds: a seed fixes the working arm (even = left, odd = right) and the object pose, so the same seeds under "normal" and
+"low_contrast" give the same task layouts. --arm balanced (default): the SAVED episodes alternate left / right, starting
+with --arm-start; a failed attempt is retried on the same arm with that arm's next seed (sim/arms.py BalancedSeeds), so
+N episodes split ceil/floor(N/2) whatever fails. --arm left|right: consecutive seeds --seed + k, that arm only.
+Keep train and validation seed ranges disjoint (train 0.., val 1,000,000..). Every attempt is logged in
+<out>/recording_log.jsonl; only successes are saved. The other arm holds its rest pose (sim/duo_env.py REST_RIGHT, mirrored).
 """
 import argparse
 import json
@@ -24,7 +26,9 @@ ap.add_argument("--max-attempts", type=int, default=0, help="0 = 4 x episodes")
 ap.add_argument("--seed", type=int, default=0, help="first attempt seed")
 ap.add_argument("--variant", default="actual", choices=["actual", "upright"], help="actual = arms tilted 45 deg (the real rig)")
 ap.add_argument("--condition", default="normal", choices=["normal", "low_contrast"])
-ap.add_argument("--arm", default="random", choices=["random", "left", "right"])
+ap.add_argument("--arm", default="balanced", choices=["balanced", "left", "right"])
+ap.add_argument("--arm-start", default="left", choices=["left", "right"],
+                help="balanced: arm of the first saved episode (collect_parallel.sh alternates it per worker)")
 ap.add_argument("--square", type=int, default=640, help="centre-crop + resize to this size; 0 = full frames (same value for recording and evaluation)")
 ap.add_argument("--scenario", default="pick_place", choices=["pick_place", "pick_place_camo", "open_drawer"])
 ap.add_argument("--task", default=None, help="language instruction (default: the scenario's, see sim/duo_env.py SCENARIOS)")
@@ -35,6 +39,7 @@ ap.add_argument("--close-along", default="x", choices=["x", "y"])
 ap.add_argument("--preview", default=None, help="directory for RGB + depth previews of the first attempt")
 a = ap.parse_args()
 
+from arms import BalancedSeeds
 from runner import start_app
 
 app = start_app()
@@ -51,10 +56,12 @@ w = EpisodeWriter(a.out, cameras=CAMS, depth_cameras=CAMS, fps=sim.fps, square=a
 sim.dump_camera_json(a.out, a.square)
 log = open(os.path.join(a.out, "recording_log.jsonl"), "a")
 saved, tries, max_tries, t0 = 0, 0, (a.max_attempts or 4 * a.episodes), time.time()
+plan = BalancedSeeds(a.seed, a.arm_start) if a.arm == "balanced" else None
+by_arm = {"left": 0, "right": 0}
 while saved < a.episodes and tries < max_tries:
-    seed = a.seed + tries
+    seed, arm = plan.next() if plan else (a.seed + tries, a.arm)
     tries += 1
-    info = sim.reset(seed, arm=None if a.arm == "random" else a.arm)
+    info = sim.reset(seed, arm=arm)
     w.start()
     shots, n = {}, [0]
 
@@ -86,7 +93,10 @@ while saved < a.episodes and tries < max_tries:
     if ok:
         w.save(task=a.task)
         saved += 1
+        by_arm[info["arm"]] += 1
+        if plan:
+            plan.saved()
     else:
         w.discard()
-print(f"SAVED {saved}/{tries} attempts -> {a.out}  ({time.time() - t0:.0f}s)")
+print(f"SAVED {saved}/{tries} attempts -> {a.out}  by arm {by_arm}  ({time.time() - t0:.0f}s)")
 app.close()

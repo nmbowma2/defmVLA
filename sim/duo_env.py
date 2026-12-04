@@ -7,7 +7,7 @@ Layout (the same for state and action, so recorded data and rollouts agree):
 
 Cameras (RGB + planar depth): left_wrist, right_wrist (D405 on the hands), front (D435). Rig: sim/cameras.yaml.
 Conditions: "normal", "low_contrast" (dim light, near-identical grey table / objects, neutral floor).
-Scenarios (the arm, left or right, is chosen per seed; the other one rests at its home pose, gripper open: the two
+Scenarios (the arm, left or right, is fixed by the seed: even = left, odd = right, see sim/arms.py; the other one rests at its home pose, gripper open: the two
 home poses are mirror images of each other, see home_q):
     pick_place              pick the opaque cube on the arm's side and put it in the bowl on that side
     pick_place_camo         the same with the cube coloured like the table: hard to see in RGB, plain in depth (a glass
@@ -30,6 +30,7 @@ from isaacsim.core.utils.types import ArticulationAction
 from isaacsim.sensors.camera import Camera
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, UsdShade
 
+from arms import arm_for_seed
 from duo_kin import Arm, Chain, mirror_q
 from rig import layout, render_window
 
@@ -338,10 +339,11 @@ class DuoSim:
 
     # ---------- episode
     def reset(self, seed, arm=None):
-        """Randomise by seed: working arm (left / right unless given) and the object pose (cube, or cabinet for
-        open_drawer). Returns an info dict for the demonstrator."""
+        """Randomise by seed: working arm (unless given: even seed = left, odd = right, so consecutive seeds split
+        exactly; sim/arms.py) and the object pose (cube, or cabinet for open_drawer). Returns an info dict for the demonstrator."""
         rng = np.random.default_rng(seed)
-        arm = arm or str(rng.choice(["left", "right"]))
+        rng.choice(["left", "right"])  # the former random arm draw, kept so a given arm and the seed's own arm get the same layout
+        arm = arm or arm_for_seed(seed)
         sgn = 1.0 if arm == "left" else -1.0
         if self.scenario == "open_drawer":
             cab_xy = np.array([CAB_NOM[0] + rng.uniform(-CAB_JITTER[0], CAB_JITTER[0]),

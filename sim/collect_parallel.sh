@@ -7,7 +7,8 @@
 #   bash sim/collect_parallel.sh data/low_contrast_train 2 50 0    --condition low_contrast     # same seeds => same layouts
 #
 # Writes OUT_PREFIX_w0 ... OUT_PREFIX_w{N-1}. Worker w takes attempt seeds SEED0 + w*100000 + k, so workers never
-# overlap. SEED CONVENTION (keep the splits disjoint): train 0.. , validation 1,000,000.. , closed-loop eval 2,000,000..
+# overlap. Arms: each worker's saved episodes alternate left / right (record_duo.py --arm balanced), even workers start
+# left, odd ones right, so the total splits exactly when WORKERS is even (or EPISODES_PER_WORKER is). SEED CONVENTION (keep the splits disjoint): train 0.. , validation 1,000,000.. , closed-loop eval 2,000,000..
 # Training reads several roots directly:  data.train_roots='[data/normal_train_w0,data/normal_train_w1,...]'
 # Python: ISAAC_PYTHON, else the active python. Worker count: MEASURED ~7 GB of RAM per process (+ ~3 GB of GPU memory),
 # so a 31 GB machine can run 2 workers (3 got OOM-killed with a desktop open); RAM_GB / 8 is a good limit. Logs: logs/collect_<name>_w<N>.log
@@ -19,7 +20,8 @@ mkdir -p logs
 name=$(basename "$OUT")
 pids=()
 for ((w = 0; w < N; w++)); do
-  "$PY" "$HERE/record_duo.py" --out "${OUT}_w${w}" --episodes "$EPS" --seed $((SEED0 + w * 100000)) "$@" \
+  start=left; [ $((w % 2)) = 1 ] && start=right     # alternate the first arm per worker: an exact left / right total
+  "$PY" "$HERE/record_duo.py" --out "${OUT}_w${w}" --episodes "$EPS" --seed $((SEED0 + w * 100000)) --arm-start $start "$@" \
       > "logs/collect_${name}_w${w}.log" 2>&1 < /dev/null &
   pids+=($!)
 done

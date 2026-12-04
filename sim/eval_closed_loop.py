@@ -3,7 +3,8 @@
     python scripts/serve_policy.py --checkpoint runs/.../checkpoint_001000_deploy --port 6040      # defmVLA env
     python sim/eval_closed_loop.py --port 6040 --episodes 20 --seed0 10000 --out results/rgbd_normal.json  # Isaac env
 
-Every episode is fully fixed by its seed (working arm, cube position, policy noise), so run the SAME --seed0 /
+Every episode is fully fixed by its seed (working arm: even seed = left, odd = right, so an even --episodes splits the arms
+exactly; cube position; policy noise), so run the SAME --seed0 /
 --episodes for every checkpoint and for both --condition normal and low_contrast. Use seeds that no training or
 validation recording used. Success = the cube ends inside the bowl on its side. Policy actions are executed in
 chunks of the server's n_action_steps, one action per 1/fps step.
@@ -20,7 +21,7 @@ ap.add_argument("--seed0", type=int, default=10000)
 ap.add_argument("--max-steps", type=int, default=240, help="policy steps per episode (the demos take ~180)")
 ap.add_argument("--variant", default="actual", choices=["actual", "upright"])
 ap.add_argument("--condition", default="normal", choices=["normal", "low_contrast"])
-ap.add_argument("--arm", default="random", choices=["random", "left", "right"])
+ap.add_argument("--arm", default="seed", choices=["seed", "left", "right"], help="seed = by seed parity (balanced)")
 ap.add_argument("--square", type=int, default=640, help="centre-crop + resize to this size; 0 = full frames (same value for recording and evaluation)")
 ap.add_argument("--scenario", default="pick_place", choices=["pick_place", "pick_place_camo", "open_drawer"])
 ap.add_argument("--task", default=None, help="language instruction (default: the scenario's; must match the training data)")
@@ -52,7 +53,7 @@ print("policy:", {k: info[k] for k in ("cameras", "depth_cameras", "use_depth", 
 results = []
 for ep in range(a.episodes):
     seed = a.seed0 + ep
-    s = sim.reset(seed, arm=None if a.arm == "random" else a.arm)
+    s = sim.reset(seed, arm=None if a.arm == "seed" else a.arm)
     pc.reset(seed=seed)
     o = run_policy(sim, pc, info, policy_task(info, s["arm"], a.task), n_exec, a.max_steps)
     r = dict(seed=seed, arm=s["arm"], success=o["success"], steps=o["steps"], success_step=o["success_step"], **sim.outcome(),
