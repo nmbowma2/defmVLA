@@ -14,7 +14,10 @@ LAYOUT = dict(cube_nom=[0.60, 0.12], cube_range=[0.04, 0.04], bowl_nom=[0.62, 0.
 # measurable in depth. The wall is a fixed WALL["H"]-tall box sunk into the table (only its top `h` shows), so changing
 # its height needs only a move, no resize. The cube is narrowed toward the centre, the bowl moved out, to make room.
 # The front camera (y ~ 0) looks over it: the wall stands beyond the cube, so it never hides the cube from that camera.
-WALL = dict(x=(0.46, 0.74), y=0.235, thick=0.015, H=0.14, h=(0.04, 0.12), cube_y=(0.13, 0.05), bowl_y=0.38)
+# It is a 5 cm deep BARRIER, not a thin wall: the camera sees a thin wall edge-on (a sliver a few pixels high, in depth as in
+# RGB); the barrier's top face is a band of many pixels whose depth changes with its height. y 0.22..0.27 keeps it on the
+# mat on both sides (mat_y -0.275..0.452), so the left and right arms see the same thing.
+WALL = dict(x=(0.46, 0.74), y=0.245, thick=0.05, H=0.14, h=(0.04, 0.12), cube_y=(0.11, 0.04), bowl_y=0.39)
 # pick_largest: three cubes of one colour, sizes[-1] the largest (the target), each on a thin column (a fraction `foot` of
 # its cube's width, coloured like the surface under it) of random height `lift` (lift < `flush` = no column: it sinks
 # out of sight and the cube stands on the table). The columns take away the cube's contact point with the table, which
