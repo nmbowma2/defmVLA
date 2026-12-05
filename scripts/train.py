@@ -32,7 +32,7 @@ DEFAULTS = {
              "balance_arms": True},   # sample left- and right-arm frames equally within each task (data.arm_balance_weights)
     "model": {"init_from": "lerobot/smolvla_base", "use_depth": True, "horizon": 50, "n_action_steps": 50,
               "defm_variant": "defm_vit_s14", "defm_weights_path": None, "defm_input_size": 448,
-              "depth_pool": "unshuffle", "depth_hidden": 1024, "depth_max_m": 0.0, "depth_readers": ["rgb", "language", "action"], "depth_reads": ["rgb", "depth", "language"], "depth_dropout": 0.25,
+              "depth_pool": "unshuffle", "depth_hidden": 1024, "depth_max_m": 0.0, "depth_readers": ["rgb", "language", "action"], "depth_reads": ["rgb", "depth", "language"], "depth_dropout": 0.0,
               "depth_noise_m": 0.0, "wrist_depth_range": None, "depth_mask_invalid": False, "native_resize": False, "lora_r": 16, "lora_alpha": 32, "lora_dropout": 0.0,
               "lora_targets": ["q_proj", "k_proj", "v_proj", "o_proj"],
               "vlm_lora_r": 0, "vlm_lora_alpha": 32, "vlm_lora_dropout": 0.0, "vlm_lora_layers": 8,

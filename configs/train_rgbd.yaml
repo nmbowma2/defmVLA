@@ -20,7 +20,7 @@ model:
   depth_readers: [rgb, language, action]      # token groups that may attend to depth: rgb, language, state, action
   depth_reads: [rgb, depth, language]         # what depth tokens may attend to: rgb, depth, language
   depth_max_m: 0.0                            # 0 = no clamp (raw sensor depth). > 0 clamps far depth to that many metres.
-  depth_dropout: 0.25                         # 0 = always use depth
+  depth_dropout: 0.0                          # 0 = always use depth (was 0.25: taught the model to do without depth)
   depth_noise_m: 0.0                          # e.g. 0.002 to mimic sensor noise
   lora_r: 16
   lora_alpha: 32
