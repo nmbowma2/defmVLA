@@ -9,6 +9,8 @@ the headless server, and its depth ablation shows how much the policy actually r
 Per split it reports the mean absolute action error (un-normalised units, valid steps only) for
   depth      the policy as trained
   no_depth   the same weights without any depth token (RGB only through the same network)
+and, under working_arm, the same error split by the episode's working arm, on that arm's own 7 joints (rad) and gripper
+(a left / right gap here means the policy learned one arm worse; equal errors put a closed-loop arm gap elsewhere).
 """
 
 import argparse
@@ -51,10 +53,14 @@ def main():
         eps = load_low_dim([root], c.get("arm_prompt", False))
         ds = make_dataset(eps, cfg.chunk_size, c["cameras"], c["depth_cameras"],
                           *((cfg.resize_imgs_with_padding[0], cfg.defm_input_size) if cfg.native_resize else (0, 0)))
-        sub = torch.utils.data.Subset(ds, list(range(0, len(ds), a.stride)))
+        picked = list(range(0, len(ds), a.stride))
+        sub = torch.utils.data.Subset(ds, picked)
+        arms = np.array([eps[ds.index[n][0]]["arm"] for n in picked])      # working arm of every evaluated chunk
         loader = torch.utils.data.DataLoader(sub, batch_size=a.batch_size, num_workers=a.num_workers)
         err = {m: [] for m in modes}
+        work = {m: {"left": [], "right": []} for m in modes}             # per arm: (valid steps, 8) of ITS joints + gripper
         gen = torch.Generator(device=dev).manual_seed(a.seed)
+        k = 0
         for b in loader:
             gt, pad = b.pop("action").numpy(), b.pop("action_is_pad").numpy()
             bs = gt.shape[0]
@@ -65,10 +71,24 @@ def main():
                 with torch.inference_mode(), torch.autocast(device_type=dev.type, dtype=torch.bfloat16,
                                                             enabled=dev.type == "cuda"):
                     pred = post(policy.predict_action_chunk(batch, noise=noise)).float().cpu().numpy()
-                err[m].append(np.abs(pred - gt)[~pad])
+                e = np.abs(pred - gt)
+                err[m].append(e[~pad])
+                for j in range(bs):                                    # state / action: [left q1..q7, grip, right q1..q7, grip]
+                    lo = 0 if arms[k + j] == "left" else 8
+                    work[m][arms[k + j]].append(e[j, ~pad[j], lo:lo + 8])
+            k += bs
             policy.config.use_depth = "depth" in modes
+        by_arm = {}
+        for m in modes:
+            for arm, v in work[m].items():
+                if v:
+                    w = np.concatenate(v)
+                    by_arm.setdefault(arm, {"chunks": int((arms == arm).sum())})
+                    by_arm[arm].update({f"mae_{m}_joints": float(w[:, :7].mean()), f"mae_{m}_grip": float(w[:, 7].mean()),
+                                        f"mae_{m}_per_joint": w[:, :7].mean(axis=0).round(5).tolist()})
         report["splits"][name] = {"root": root, "chunks": len(sub),
-                                  **{f"mae_{m}": float(np.concatenate(v).mean()) for m, v in err.items()}}
+                                  **{f"mae_{m}": float(np.concatenate(v).mean()) for m, v in err.items()},
+                                  "working_arm": by_arm}
     print(json.dumps(report, indent=1))
     if a.out:
         with open(a.out, "w") as fh:
