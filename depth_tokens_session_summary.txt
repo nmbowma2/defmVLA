@@ -1,0 +1,121 @@
+defmVLA: DEPTH-TOKENS APPROACH, SESSION SUMMARY
+================================================
+Branch: depth-tokens (local checkout ~/defmVLA_depthtokens, pushed to nmbowma2/defmVLA).
+It is rebased onto the refactor commit d9a552c.
+
+GOAL
+----
+Test whether giving SmolVLA its own depth tokens improves manipulation over an RGB-only
+baseline. The depth tokens come from a frozen DeFM encoder and a projector, and they join
+the model through masked attention, not fusion.
+Hypothesis: the VLM's LoRA adapters plus full action-expert training learn depth
+relationships through attention alone, and improve performance beyond the earlier
+fused design.
+
+ARCHITECTURE (FINAL DESIGN)
+---------------------------
+- Each depth camera adds 64 depth tokens (DeFM, then the DepthProjector), placed after the
+  RGB tokens in the prefix.
+- Depth tokens share their RGB token's position ids, so language and state positions are
+  unchanged.
+- Each depth token is scaled to the RMS of its camera's RGB tokens (match_rms).
+- No fusion and no gate. VLM LoRA and full action-expert training are kept.
+- Attention mask (who reads what):
+
+    Token     | Reads
+    ----------|----------------------------------------
+    RGB       | RGB, depth, language
+    depth     | depth, RGB           (NOT language)
+    language  | RGB, language        (stock SmolVLA)
+    state     | RGB, language, state (stock SmolVLA)
+    action    | everything (causal among actions)
+
+- Depth reaches language and state indirectly through RGB. This is accepted by design.
+- Missing or dropped depth is masked for every token, so with depth off the network is
+  exactly its own RGB-only version.
+- Depth dropout is 0.25 per sample, with all cameras dropped together. It trains that
+  RGB-only path, which makes depth-off evaluation a real test.
+- The mask covers every attention path:
+  - training even layers (joint attention)
+  - training odd layers (expert cross-attention)
+  - inference prefix KV-cache fill
+  - every denoising step (10 steps)
+- SDPA memory-efficient attention replaces eager attention.
+- New config option model.depth_reads (default [rgb, depth]) controls which tokens depth
+  reads. It is validated, stored in the training contract, and kept through merge.
+
+ACCOMPLISHMENTS
+---------------
+1. Implemented the design in src/defmvla/policy.py, scripts/train.py and
+   configs/train_rgbd.yaml.
+2. Wrote a rigorous test suite, tests/test_depth_attention.py (15+ tests). It checks:
+   - Every attention call against the mask table, for several reader settings, several
+     depth_reads settings, and two depth cameras with per-sample dropout.
+   - Bad settings are refused.
+   - Layer-by-layer reach: language and state are unaffected at layer 0 and affected
+     indirectly from layer 1.
+   - Changing the text leaves depth unchanged at layer 0 (depth does not read language).
+   - No readers is identical to no depth.
+   - Only the action expert reads depth.
+   - Training velocity equals inference velocity (gap exactly 0; control gap 2.4e-6).
+   - Samples in a batch are independent.
+   - Gradients reach only valid depth tokens.
+3. Ran a mutation test: the new tests catch 12 of 13 deliberately broken versions. The
+   13th is an equivalent mutant in torch 2.11. The old tests missed 2 real bugs that the
+   new tests catch.
+4. All 58 tests pass.
+5. Ran an end-to-end smoke test:
+   - 40 training steps with the pipeline recipe.
+   - merge (depth_reads kept).
+   - eval_offline with depth on and off.
+   - Serve self-test: 0.29 s with depth, 0.25 s without.
+   - Client round trip: 16x7 actions, repeatable, 0.094 s warm. A request without depth
+     is correctly refused.
+6. Pipeline updates:
+   - Full resolution is the default (1280x720 rig, native resize, invalid-depth masking,
+     wrist depth range 0.07 to 0.5 m).
+   - Added a DATA_FROM option to reuse another checkout's recordings. It is tested, but
+     not used now.
+7. Updated the README: mask table, depth_reads, design questions, test suite, status.
+8. Launched the overnight workstation run (tmux dtok_noah, GPU 1, ~/ws_noah):
+   - Robot USD build OK.
+   - New full-res data: 50 training episodes per task.
+   - Train RGB and RGB-D, then evaluate in the normal environment and the zero-shot
+     low-contrast environment.
+   - Tasks: pick_place_camo, then open_drawer.
+
+PROBLEMS WORKED THROUGH
+-----------------------
+- Mask scope. Confirmed that every attention path (training, cache fill, denoising) uses
+  the mask, not just one of them.
+- Design choice. Removed the depth-to-language link while keeping stock SmolVLA
+  language-to-RGB attention. Confirmed that stock SmolVLA does have language-to-RGB.
+- False test failures. Two numerical effects looked like bugs:
+  - Float32 rounding on outlier activations (~2000): switched to relative-error checks.
+  - TF32 cuDNN convolutions in DeFM (batch-size-dependent gap of 4e-4): disabled TF32 in
+    the test.
+  Both were tracked down and confirmed not to be bugs.
+- Test hygiene. Fixed the test's handling of padded language rows, a wrong contract key in
+  the client test, and the dropout test code.
+- Data resolution. RIG=square does not give full resolution, and old data cannot be
+  up-converted. Decided to record fresh full-res data (n=50 per task) and retrain both
+  models under the same criterion as the original setup.
+- Shared workstation safety. Work stays only in ~/ws_noah, nothing kills other users'
+  tmux sessions, and the EULA flag is set by the user.
+
+EVALUATION PLAN
+---------------
+- Compare RGB-D (depth tokens) against RGB-only.
+- Same seeds and episodes, same training criterion as the original setup.
+- Conditions: normal environment and zero-shot low contrast.
+- Also look at the attention logs.
+- Outputs:
+  - runs/<scenario>_dtok_{rgb,rgbd}
+  - results/summary_<scenario>_dtok.txt
+
+NEXT STEPS
+----------
+- Morning check:
+    cd ~/ws_noah/defmVLA_depthtokens && tail -n 15 logs/pipeline/progress.log && cat results/summary_*_dtok.txt
+- Analyse the results: success rates for RGB-D vs RGB, normal vs low contrast.
+- Optional: delete the old square data after the results are in.

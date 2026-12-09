@@ -1,0 +1,129 @@
+defmVLA: PROGRESS SUMMARY
+==========================
+Project: SmolVLA (lerobot 0.6.1) with a frozen DeFM depth encoder fused into the RGB image tokens, trained in
+Isaac Sim 6.2 on a dual-arm robot. Question: does adding depth (RGB-D) make the policy more robust than RGB only,
+especially when tested zero-shot in a low-contrast scene it was never trained on?
+
+Workstation: thinkstation-p8 (shared hierlab account, all work under ~/ws_noah). Conda envs: defmvla (training,
+serving), defmvla-isaac (simulation). One resumable script (scripts/run_pipeline.sh) records data, trains RGB and
+RGB-D with identical settings, runs offline checks and closed-loop evaluation, and writes a summary.
+
+Experimental design (kept fixed throughout)
+-------------------------------------------
+- Train ONLY on normal-lighting data. Low contrast is a zero-shot test (darker light, grey table, no mat,
+  grey objects).
+- RGB and RGB-D models get the same data, seed, steps and recipe; the only difference is the depth branch.
+- Closed-loop evaluation: 40 episodes per model and condition with identical seeds (2,000,000..), so the
+  comparisons are paired (Wilson 95% intervals, exact McNemar test).
+- Depth enters through a gated residual: gate starts at 0, so the RGB-D model starts out exactly the RGB model
+  and only uses depth as far as training opens the gate.
+
+
+1. GETTING A WORKING BASELINE
+=============================
+Problem: the first RGB model (LoRA on the action expert, 3,000 steps) succeeded on only 6/40 (15%) in normal
+light, far below the ~60% a comparable setup (entry-VLA, n=20 demos) reaches.
+
+What was done:
+- Adopted the entry-VLA recipe: train the whole action expert (not LoRA), 16-step action chunks with 8
+  executed before re-planning, 8,000 steps, and an arm prompt ("left arm: ..." / "right arm: ...") read from
+  which arm moves in the data.
+- Fixed a silent pipeline bug: Isaac Sim sometimes crashed at start-up ("ReferenceTime annotator not
+  registered") but exited 0, so evaluation stages were marked done with no results. The pipeline now checks
+  that the result file exists and retries up to 4 times.
+- Pinned everything to one chosen GPU; offline checks and closed loop also use the GPU.
+
+Result (pick and place, red cube):
+  RGB    normal 27/40 (68%)   low contrast 0/40
+  RGB-D  normal 29/40 (72%)   low contrast 0/40
+  McNemar p = 0.754 (no difference); depth gate ~0.005.
+=> Baseline reached the expected range (15% -> 68-72%). Depth gave no measurable benefit.
+
+
+2. SIMULATION AND DATA IMPROVEMENTS
+===================================
+- Red soft fingers on the sim grippers (URDF/xacro materials + runtime paint), so sim matches the planned
+  real-robot fingers. All old white-gripper data was removed and recollected.
+- Confirmed the full 16-D joint state (both arms' 7 joints + gripper closedness) is fed into the VLA.
+- Video export for presentations: scripts/make_video.py (RGB, optional depth, speed/scale options).
+- Camera calibration check: rendered the calibrated ego camera at every calibration pose and overlaid the real
+  photos. The ChArUco board projects within 1-2 px and the arm overlays match; no joints flipped or occluded.
+- Scene matched to the real setup: table top height from the calibration (0.069 m), black mat colour and
+  finish tuned against real photos (roughness 0.95, IOR 1.1, since default specular could not render it dark
+  enough).
+
+New scenarios meant to make depth necessary:
+- Transparent/glass object: investigated and dropped. OmniGlass renders dark in real-time RTX (easy for RGB),
+  removing shadows also removed the object from depth, and path tracing gave the same contrast as a red cube.
+- pick_place_camo: the cube is the same colour and finish as the mat.
+- open_drawer: the industry-standard Isaac Lab Sektion cabinet (Isaac-Open-Drawer-Franka-v0 asset), placed for
+  the calibrated cameras. Problems solved: the top-drawer handle was out of camera view (switched to the bottom
+  drawer, cabinet at 0.74 m), and the shared home pose put the gripper inside the cabinet (0/10), so it got its
+  own home pose. A new drawer demonstrator (approach, grasp, pull 0.25 m, hold) succeeded 8/8 and 3/3 in local
+  checks, in both conditions.
+
+Workstation problems worked through: old code still running, a typo in the EULA export, and partial data folders
+left by a killed run that blocked recording (removed, then re-run cleanly).
+
+
+3. CAMOUFLAGED-CUBE RESULTS
+===========================
+  RGB    normal 31/40 (78%)  left arm 23/24, right arm 8/16   low contrast 0/40
+  RGB-D  normal 26/40 (65%)  left arm 23/24, right arm 3/16   low contrast 0/40
+  Paired test (normal): RGB alone won 7, RGB-D alone won 2, exact McNemar p = 0.18 (not significant).
+  Depth gate: 0.0045 by step 1,320, 0.0059 at the end (flat).
+Drawer data was recorded (60 training, 20 validation, 10 low-contrast validation episodes); its training run was
+stopped on purpose to switch to the new recipe below.
+
+Lessons from the analysis:
+- Camouflage did not remove the RGB signal: RGB did as well as with the red cube.
+- The gate value alone is misleading. On an older checkpoint, a gate of 0.0066 produced a depth signal 9-16% the
+  size of the RGB tokens, yet switching depth off changed the actions by only ~0.002 on average. The right test
+  is action error with depth on vs off (now in the summary).
+- 0/40 in low contrast does not by itself prove depth is ignored: the RGB tokens are also unfamiliar there.
+- The right arm is much weaker than the left in both models (open item).
+
+
+4. NEW RECIPE: ADAPTING THE BACKBONE TO DEPTH
+=============================================
+Idea: with the backbone frozen, the VLM may never learn to interpret RGB+depth tokens. Retrain with the
+backbone partly trainable, for BOTH models so the comparison stays fair.
+
+Design decisions:
+- Depth is still ADDED to the RGB tokens (no new tokens); gate starts at 0 and stays trainable.
+- Trainable: connector/image projector fully (11.8M parameters); LoRA rank 16 on q/k/v/o of all 16 VLM language
+  layers (1.58M, all 16 because depth joins before the first layer); whole action expert (98.2M); depth fusion
+  MLP + gate (7.3M, RGB-D only). Frozen: SigLIP vision encoder, DeFM, VLM base weights.
+- Learning rates: action expert 1e-4, backbone parts 5e-5, depth fusion 4e-4. LoRA dropout 0.05. 10,000 steps.
+  Start from lerobot/smolvla_base. One training seed first, three if depth shows an effect.
+- The checkpoint with the lowest normal-validation loss is evaluated (saved every 2,000 steps).
+
+Implementation details that needed fixing:
+- lerobot keeps the VLM in eval mode, which silently switches off LoRA dropout. Now re-enabled.
+- Adapted layers and the connector are held in float32 so small updates are not rounded away by bf16; this also
+  makes the deployment merge exact and lets the model run without autocast.
+- Validation used different samples every time, so losses were not comparable between checkpoints. Fixed.
+- New log value depth_ratio (depth signal size relative to RGB tokens) beside depth_gate.
+- The summary now reports depth on/off action error and which checkpoint was evaluated.
+- GPU must be set explicitly (no default), and results use a new tag (<scenario>_vlmlora), so earlier results
+  are kept.
+- Verified: 32 automated tests pass (including LoRA on 8 and on 16 layers, save/load/merge), and a short
+  end-to-end run of both models (train, merge, offline eval) works. Peak GPU memory 12.5 GB.
+
+Attention check (older checkpoint): language and depth do mix. Image and language tokens read each other, and
+language tokens change about as much as image tokens when depth is switched off. Most of depth's effect on
+actions still reaches the action expert through the image tokens (95%, vs 34% through language). Decision:
+leave the attention mask as it is for this run; separate depth tokens with their own mask is a possible next
+experiment.
+
+
+5. STATUS AND NEXT STEPS
+========================
+- Code is written and tested locally. To do: commit and push the 9 changed files, pull on the workstation, and
+  run camo then drawer:
+    GPU=<n> WORKERS=3 EPS=20, SCENARIO=pick_place_camo then open_drawer (existing recordings are reused).
+- Results go to results/summary_<scenario>_vlmlora.txt. Check the depth on/off error first.
+- Open items: right-arm weakness; real idle-arm pose vs the sim parked pose; real fingers not red yet; the drawer
+  scenario needs internet for the Isaac asset server.
+- Ideas if depth is still unused: wider object randomization (currently +-4 cm), RGB degradation augmentation
+  during training (same for both models), separate depth tokens with a custom attention mask, more seeds.

@@ -1,0 +1,110 @@
+# Every parameter for cameras.launch.py. Edit this instead of passing arguments
+# on the command line.
+#
+# Filter names and ranges below were read off a live realsense2_camera 4.58.4
+# node; `threshold_filter` does not exist in this version and is not available.
+
+sources:
+  # Read in place from the calibration repo, so re-running the calibration
+  # takes effect on the next launch with nothing to copy.
+  cameras_file: "/ros2_ws/src/camera/camera_calibration/config/cameras.yaml"
+  calibration_file: "/ros2_ws/src/camera/camera_calibration/results/calibration.yaml"
+
+# Empty launches every camera that is both configured and calibrated.
+# cameras: []
+cameras:
+  - hand1
+  - hand2
+  - ego
+
+streams:
+  # WxHxFPS for depth and colour. Empty uses the per-camera values in
+  # cameras_file. All three cameras share one USB root port, so this is the
+  # main bandwidth knob -- see README.
+  profile: "640x480x15"
+  # Nothing here consumes infrared or the D435i IMU, and that traffic shares
+  # the same oversubscribed USB path.
+  enable_infra: false
+  enable_imu: false
+  # Hardware-reset each device before streaming. Costs a few seconds at start
+  # up, and recovers a camera left wedged by a killed process -- the symptom is
+  # a flood of `xioctl(VIDIOC_QBUF) ... No such device` with no frames, while
+  # `rs-enumerate-devices` still lists the camera.
+  initial_reset: false
+
+# librealsense post-processing. Runs on the host CPU inside the driver, in the
+# fixed order: decimation -> disparity -> spatial -> temporal -> hole filling.
+filters:
+  decimation:
+    # Halves depth resolution per magnitude step. Cuts noise and point count,
+    # at the cost of fine detail.
+    enable: false
+    filter_magnitude: 2          # 2..8
+  disparity:
+    # Leave this OFF. realsense2_camera 4.58.4 applies the forward transform
+    # but never converts back, so the depth stream stays DISPARITY32 and the
+    # node drops every frame:
+    #   Format DISPARITY32 is not supported in realsense2_camera node.
+    #   cv::Mat is empty. Ignoring this frame.
+    enable: false
+  spatial:
+    enable: true
+    filter_magnitude: 2          # 1..5, iterations
+    filter_smooth_alpha: 0.5     # 0.25..1.0, lower is smoother
+    filter_smooth_delta: 20      # 1..50, edge-preserving threshold
+    holes_fill: 0                # 0..5, 0 disables
+  temporal:
+    # Averages across frames. Good for the static ego/exo cameras; on the
+    # wrist camera it smears depth while the arm moves -- see per_camera below.
+    enable: true
+    filter_smooth_alpha: 0.4     # 0..1, lower is smoother
+    filter_smooth_delta: 20      # 1..100
+    holes_fill: 3                # 0..8 frames of persistence
+  hole_filling:
+    # Invents depth for missing pixels. Off by default: it fabricates geometry,
+    # which is the wrong trade for collision checking.
+    enable: false
+    holes_fill: 1                # 0=left, 1=farthest, 2=nearest
+
+# Anchors each camera's optical frame to the arm it was calibrated against,
+# straight from calibration_file. Turn this off only if something else is
+# already publishing those transforms -- two publishers would give the frame
+# two parents and break the TF tree.
+extrinsics:
+  publish: true
+  # hand1 and hand2 use the same rigid camera mount. Reuse hand2's calibrated
+  # flange-to-camera pose for hand1, but attach it to hand1's configured robot
+  # (left_fr3_link8). Remove this entry after calibrating hand1 independently.
+  shared_eye_in_hand:
+    hand1: hand2
+
+# Publish color, aligned depth, and camera info without building point clouds.
+pointcloud:
+  publish: false
+
+# Downsamples the cloud before it is published.
+voxel_grid:
+  enable: true
+  leaf_size: 0.005               # metres
+  # Optional range gate applied along one field before voxelising. Leave
+  # filter_field_name empty to disable it.
+  filter_field_name: "z"
+  filter_limit_min: 0.1
+  filter_limit_max: 1.5
+
+# Per-camera overrides, merged over everything above. Only the keys given here
+# are replaced.
+per_camera:
+  ego:
+    streams:
+      # D435i IR projector on (0 off, 1 on, 2 auto). Improves depth on
+      # low-texture surfaces. The IR images will show the dot pattern.
+      emitter_enabled: 1
+  hand1:
+    filters:
+      temporal:
+        enable: false
+  hand2:
+    filters:
+      temporal:
+        enable: false
