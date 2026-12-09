@@ -94,6 +94,29 @@ def offline(exp, tasks):
                     on, off = mean("mae_depth"), mean("mae_no_depth")
                     cells.append(f"RGB-D on {on:.5f} off {off:.5f} ({100 * (off / on - 1):+.1f} % without depth)")
             print(f"  {task:16s} {cond:13s} " + ("   ".join(cells) if cells else "missing"))
+    offline_by_arm(rep, tasks)
+
+
+def offline_by_arm(rep, tasks):
+    """Working arm's own joint error (rad, mean of its 7 joints) and gripper error, left vs right, normal condition."""
+    if not any("working_arm" in s for r in rep.values() for s in r.values()):
+        return                                                    # report from before eval_offline split by arm
+    print("\nOffline error of the WORKING arm, normal condition (joints: rad, mean of 7; right / left > 1 = right learned worse)")
+    for task in tasks:
+        cells = []
+        for m in MODELS:
+            key = "mae_rgb" if m == "rgb" else "mae_depth"
+            got = {}
+            for arm in ("left", "right"):
+                sp = [s["working_arm"][arm] for k, s in rep.get(m, {}).items()
+                      if k.startswith(f"{task}/normal/") and arm in s.get("working_arm", {})]
+                n = sum(s["chunks"] for s in sp)
+                if n:
+                    got[arm] = tuple(sum(s[f"{key}_{p}"] * s["chunks"] for s in sp) / n for p in ("joints", "grip"))
+            if len(got) == 2:
+                (lj, lg), (rj, rg) = got["left"], got["right"]
+                cells.append(f"{m.upper():5s} joints L {lj:.5f} R {rj:.5f} (x{rj / lj:.2f})  grip L {lg:.4f} R {rg:.4f}")
+        print(f"  {task:16s} " + ("   ".join(cells) if cells else "missing"))
 
 
 def training(exp):
