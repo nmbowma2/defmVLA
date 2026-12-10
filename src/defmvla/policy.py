@@ -23,6 +23,15 @@ positions they have without depth. With every depth token masked the policy is t
 SmolVLA's own code runs unmodified: `embed_prefix` is wrapped to insert the tokens, the transformer's `forward` is wrapped to
 edit the attention mask and the position ids it receives. Training and inference both go through these two wrappers.
 
+Heatmap stream (`heatmap`, independent of the DeFM stream; either, both or neither)
+-----------------------------------------------------------------------------------
+    [RGB images | HEATMAP images | DeFM tokens | language | state]
+For every camera in `depth_map` its depth becomes a normalised heatmap image (fixed per-camera range, inverse depth,
+turbo) that is appended to SmolVLA's image list, so it goes through the same frozen SigLIP + connector as RGB and is an
+image token in every respect: it attends to / is attended by exactly what RGB is (the "RGB" row and column above). With
+`heatmap_shared_pos` each heatmap token takes the position id of the RGB token of the same image region (a soft RoPE prior,
+nothing is tied or fused); off = sequential positions, like one more camera.
+
 Trainable / frozen
 ------------------
 frozen:     SigLIP, DeFM, the VLM's own text weights
@@ -46,7 +55,7 @@ from lerobot.configs import PreTrainedConfig
 from lerobot.policies.smolvla.configuration_smolvla import SmolVLAConfig
 from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
 
-from .fusion import DeFMEncoder, DepthProjector, match_rms, resize_depth_like_rgb, resize_rgb_antialias
+from .fusion import DeFMEncoder, DepthProjector, depth_heatmap, match_rms, resize_depth_like_rgb, resize_rgb_antialias
 
 READERS = ("rgb", "language", "state", "action")  # may read depth (depth_readers)
 DEPTH_SOURCES = ("rgb", "depth", "language")  # depth may read (depth_reads)
@@ -85,6 +94,12 @@ class DepthSmolVLAConfig(SmolVLAConfig):
     depth_mask_invalid: bool = False  # DeFM scales over valid pixels only; depth tokens without any valid pixel are masked
     # Resize the stored frame once per encoder: RGB antialiased to SigLIP's size, depth straight to DeFM's size.
     native_resize: bool = False
+
+    # --- heatmap stream: normalised depth as extra SigLIP images (the DeFM stream above is unaffected) -----
+    heatmap: bool = False  # for every camera in depth_map: depth -> heatmap image -> SigLIP -> connector
+    # per depth key [near, far] metres: inverse depth over this range -> turbo; outside clamps to the end colours
+    heatmap_range_m: dict[str, list[float]] = field(default_factory=dict)
+    heatmap_shared_pos: bool = True  # heatmap token = position id of its RGB token; False = sequential
 
     # --- LoRA on the action expert (0 = no adapters) -------------------------------------------------
     lora_r: int = 0
@@ -126,6 +141,13 @@ class DepthSmolVLAConfig(SmolVLAConfig):
             raise ValueError(f"depth_reads must be a non-empty subset of {DEPTH_SOURCES}, got {self.depth_reads}")
         if not 0.0 <= self.depth_dropout < 1.0:
             raise ValueError("depth_dropout must be in [0, 1)")
+        if self.heatmap:
+            missing = set(self.depth_map.values()) - set(self.heatmap_range_m)
+            if not self.depth_map or missing:
+                raise ValueError(f"heatmap needs depth_map and a heatmap_range_m for every depth key, missing {sorted(missing)}")
+            for k, r in self.heatmap_range_m.items():
+                if len(r) != 2 or not 0 < r[0] < r[1]:
+                    raise ValueError(f"heatmap_range_m[{k!r}] must be [near, far] metres with 0 < near < far, got {r}")
 
 
 def sdpa_attention(mask, batch_size, head_dim, q, k, v):
@@ -151,16 +173,19 @@ class DepthSmolVLAPolicy(SmolVLAPolicy):
         m._depth_tok = None  # per-forward list of (tokens, valid), aligned with the image list
         m._layout = None  # where the token groups sit in the current prefix, set by embed_prefix
         m._probe = None  # dict: collect attention statistics (see attention_to_depth)
-        if config.use_depth:
+        m._heat = None  # per-forward: for each appended heatmap image, the index of its RGB image (set by prepare_images)
+        if config.use_depth or config.heatmap:
             unknown = set(config.depth_map) - set(config.image_features)
             if not config.depth_map or unknown:
                 raise ValueError(f"depth_map must map RGB features of the policy to depth keys; unknown RGB keys "
                                  f"{sorted(unknown)}, image features {list(config.image_features)}")
+        if config.use_depth:
             m.depth_encoder = DeFMEncoder(config.defm_variant, config.defm_pretrained, config.defm_weights_path,
                                           config.defm_input_size)
             m.depth_projector = DepthProjector(m.depth_encoder.out_channels, m.depth_encoder.grid,
                                          self.image_token_grid(), m.vlm_with_expert.config.text_config.hidden_size,
                                          hidden=config.depth_hidden, pool=config.depth_pool)
+        if config.use_depth or config.heatmap:
             self._install_hooks()
         if config.expert_float32:
             self.expert.float()
@@ -211,19 +236,23 @@ class DepthSmolVLAPolicy(SmolVLAPolicy):
         def embed_prefix(images, img_masks, lang_tokens, lang_masks, state=None):
             embs, pad, att = stock_embed(images, img_masks, lang_tokens, lang_masks, state=state)
             m._layout = None
-            if m._depth_tok is None:
+            heat = m._heat or []
+            if m._depth_tok is None and not heat:
                 return embs, pad, att
             lead = m.global_image_start_token.numel() if m.add_image_special_tokens else 0
             tail = m.image_end_token.numel() if m.add_image_special_tokens else 0
             block, n_lang = lead + n + tail, lang_masks.shape[1]
             bsize, length, dim = embs.shape
-            a = len(images) * block  # the depth tokens go right after the images
+            a = len(images) * block  # the depth tokens go right after the images (the heatmap images are images)
+            h0 = a - len(heat) * block  # the heatmap images are the last ones
             n_state = length - a - n_lang
-            if len(m._depth_tok) > len(images) or n_state < 1 or n_state > 2 or m.prefix_length > 0:
+            if (len(m._depth_tok or []) + len(heat) > len(images) or n_state < 1 or n_state > 2 or m.prefix_length > 0
+                    or (heat and self.config.heatmap_shared_pos and (lead or tail))):
                 raise RuntimeError(f"unexpected prefix of {length} tokens ({len(images)} images of {block}, {n_lang} language): "
-                                   "the depth hook is out of sync with this lerobot version / config (prefix_length must be off)")
+                                   "the depth hook is out of sync with this lerobot version / config (prefix_length must be off, "
+                                   "no image special tokens with heatmap_shared_pos)")
             toks, valid, src = [], [], []
-            for i, tv in enumerate(m._depth_tok):
+            for i, tv in enumerate(m._depth_tok or []):
                 if tv is None:
                     continue
                 t, v = tv
@@ -233,11 +262,25 @@ class DepthSmolVLAPolicy(SmolVLAPolicy):
                 toks.append(match_rms(t, embs[:, s:s + n]))
                 valid.append(v & pad[:, s:s + n])
                 src += range(s, s + n)
-            toks, valid = torch.cat(toks, 1), torch.cat(valid, 1)
+            if toks:
+                toks, valid = torch.cat(toks, 1), torch.cat(valid, 1)
+                embs = embs.float()  # bf16 would round the projector's output
+            else:  # heatmap only: no DeFM token in the prefix
+                toks, valid = embs.new_zeros(bsize, 0, dim), pad.new_zeros(bsize, 0)
+            dst, hsrc = [], []
+            if heat and self.config.heatmap_shared_pos:
+                for j, i in enumerate(heat):
+                    dst += range(h0 + j * block, h0 + (j + 1) * block)
+                    hsrc += range(i * block, (i + 1) * block)
+            n_valid = valid.sum(1, keepdim=True)
+            n_heat = pad[:, h0:a].sum(1, keepdim=True) if dst else torch.zeros_like(n_valid)
             b = a + toks.shape[1]
-            m._layout = {"a": a, "b": b, "lang_end": b + n_lang, "prefix": length + toks.shape[1], "valid": valid,
-                         "src": torch.tensor(src, device=embs.device), "n_valid": valid.sum(1, keepdim=True), "other": pad.sum(1, keepdim=True)}
-            embs = embs.float()  # bf16 would round the projector's output
+            idx = lambda x: torch.tensor(x, dtype=torch.long, device=embs.device)  # noqa: E731
+            m._layout = {"a": a, "b": b, "h0": h0, "lang_end": b + n_lang, "prefix": length + toks.shape[1], "valid": valid,
+                         "src": idx(src), "heat_dst": idx(dst), "heat_src": idx(hsrc), "n_valid": n_valid,
+                         "shift": n_valid + n_heat,  # tokens that take an RGB token's position: everything after moves back
+                         "n_rgb": pad[:, :h0].sum(1, keepdim=True), "n_heat_tok": pad[:, h0:a].sum(1, keepdim=True),
+                         "other": pad.sum(1, keepdim=True)}
             return (torch.cat([embs[:, :a], toks, embs[:, a:]], 1), torch.cat([pad[:, :a], valid, pad[:, a:]], 1),
                     torch.cat([att[:, :a], att.new_zeros(bsize, toks.shape[1]), att[:, a:]], 1))
 
@@ -255,12 +298,13 @@ class DepthSmolVLAPolicy(SmolVLAPolicy):
                         if group not in sources:  # the depth rows
                             mask[:, a:b, cols] = False
                     pos = position_ids.clone()
-                    pos[:, b:] -= lay["n_valid"]  # cumsum counted the valid depth tokens
+                    pos[:, b:] -= lay["shift"]  # cumsum counted the valid depth (and shared-position heatmap) tokens
+                    pos[:, lay["heat_dst"]] = pos[:, lay["heat_src"]]  # RGB positions: not moved
                     pos[:, a:b] = pos[:, lay["src"]]
                 else:  # denoising step: rows = suffix, columns = cached prefix + suffix
                     if "action" not in readers:
                         mask[:, :, a:b] = False
-                    pos = position_ids - lay["n_valid"]
+                    pos = position_ids - lay["shift"]
                 attention_mask, position_ids = mask, pos
             return stock_forward(attention_mask=attention_mask, position_ids=position_ids, past_key_values=past_key_values,
                                  inputs_embeds=inputs_embeds, use_cache=use_cache)
@@ -275,52 +319,85 @@ class DepthSmolVLAPolicy(SmolVLAPolicy):
     @torch.no_grad()
     def _probe_attention(self, mask, head_dim, q, k):
         lay, probe = self.model._layout, self.model._probe
-        a, b, end, rows, cols = lay["a"], lay["b"], lay["prefix"], q.shape[1], k.shape[1]
+        a, b, h0, end, rows, cols = lay["a"], lay["b"], lay["h0"], lay["prefix"], q.shape[1], k.shape[1]
+        rgb, heat, depth, lang = slice(0, h0), slice(h0, a), slice(a, b), slice(b, lay["lang_end"])
+        # key: share of the rows' attention that lands on the columns. attn_* = on DeFM tokens, heat_* = on heatmap tokens
         if rows >= end:  # prefix (+ joint self-attention, whose action rows also see each other: not logged here)
-            pick = {"rgb": slice(0, a), "language": slice(b, lay["lang_end"])}
-        elif cols == end:
-            pick = {"action": slice(0, rows)}  # expert cross-attention over the prefix
+            pairs = [("attn_rgb", rgb, depth), ("attn_heatmap", heat, depth), ("attn_language", lang, depth),
+                     ("heat_rgb", rgb, heat), ("heat_language", lang, heat), ("heat_reads_rgb", heat, rgb)]
+        elif cols == end:  # expert cross-attention over the prefix
+            pairs = [("attn_action", slice(0, rows), depth), ("heat_action", slice(0, rows), heat)]
         else:
             return
         groups = q.shape[2] // k.shape[2]
         kk = k.repeat_interleave(groups, dim=2).float().transpose(1, 2)
         w = torch.matmul(q.float().transpose(1, 2), kk.transpose(2, 3)) * head_dim**-0.5
         w = torch.where(mask[:, None], w, torch.finfo(w.dtype).min).softmax(-1)
-        for name, r in pick.items():
-            share = w[:, :, r, a:b].sum(-1)  # (B, heads, rows)
+        for key, r, c in pairs:
+            if r.stop <= r.start or c.stop <= c.start:
+                continue
+            share = w[:, :, r, c].sum(-1)  # (B, heads, rows)
             real = mask[:, r].any(-1)[:, None].expand_as(share)  # rows that attend to anything (not padded text)
             if real.any():
-                probe.setdefault(name, []).append(float(share[real].mean()))
+                probe.setdefault(key, []).append(float(share[real].mean()))
 
     @torch.no_grad()
     def attention_to_depth(self, batch, **kw) -> dict[str, float]:
         """Share of attention that lands on depth tokens in one pass: of the action tokens' cross-attention, of the RGB tokens
         and of the (real, unpadded) language tokens. `attn_uniform` = share if all valid prefix tokens were attended equally. High attention is not proof of use
-        (the depth on / off error is), but a share near zero means depth is ignored."""
+        (the depth on / off error is), but a share near zero means depth is ignored.
+        With the heatmap stream also heat_{action,rgb,language} (share on heatmap tokens), heat_reads_rgb (heatmap rows on
+        RGB tokens), attn_heatmap (heatmap rows on DeFM tokens) and their uniform shares heat_uniform / rgb_uniform."""
         m = self.model
-        if not self.config.use_depth:
+        if not (self.config.use_depth or self.config.heatmap):
             return {}
         m._probe = {}
         try:
-            self._uniform = 0.0
+            self._uniform = {}
             self.forward(batch, **kw)
-            out = {f"attn_{k}": sum(v) / len(v) for k, v in m._probe.items() if v}
+            out = {k: sum(v) / len(v) for k, v in m._probe.items() if v}
         finally:
             m._probe = None
-        out["attn_uniform"] = self._uniform
+        out.update(self._uniform)
         return out
 
     # ------------------------------------------------------------------ full-resolution RGB
     def prepare_images(self, batch):
         """Stock SmolVLA resizes with plain bilinear sampling, which skips pixels when shrinking a full-resolution
         frame (1280 -> 512). native_resize does the same letterbox geometry antialiased; stock then finds nothing left to do."""
-        if self.config.native_resize and self.config.resize_imgs_with_padding is not None:
-            w, h = self.config.resize_imgs_with_padding
+        cfg, raw = self.config, batch
+        if cfg.native_resize and cfg.resize_imgs_with_padding is not None:
+            w, h = cfg.resize_imgs_with_padding
             batch = dict(batch)
-            for k in (k for k in self.config.image_features if k in batch):
+            for k in (k for k in cfg.image_features if k in batch):
                 img = batch[k][:, -1] if batch[k].ndim == 5 else batch[k]
                 batch[k] = resize_rgb_antialias(img, w, h)
-        return super().prepare_images(batch)
+        images, img_masks = super().prepare_images(batch)
+        if cfg.heatmap:
+            images, img_masks = list(images), list(img_masks)
+            self.model._heat = []
+            for i, key in enumerate(k for k in cfg.image_features if k in raw):
+                if key in cfg.depth_map:
+                    images.append(self.heatmap_image(raw, key, images[i]) * 2.0 - 1.0)  # SigLIP range, like stock
+                    img_masks.append(img_masks[i])
+                    self.model._heat.append(i)
+        return images, img_masks
+
+    def heatmap_image(self, batch: dict, key: str, like: Tensor) -> Tensor:
+        """(B, 3, H, W) in [0, 1]: the normalised depth heatmap of camera `key`, in the letterbox geometry of its
+        prepared RGB image `like` (black padding, like RGB). Raw depth: the DeFM-side range masking does not apply."""
+        dkey = self.config.depth_map[key]
+        if dkey not in batch:
+            raise KeyError(f"batch has {key!r} but not its depth {dkey!r}")
+        d = batch[dkey]
+        d = d[:, -1] if d.ndim == 5 else d
+        d = d[:, None] if d.ndim == 3 else d
+        rgb = batch[key]
+        if d.shape[-2:] != rgb.shape[-2:] and d.shape[-1] != d.shape[-2]:  # square = letterboxed by the data loader
+            raise ValueError(f"{dkey} {tuple(d.shape[-2:])} is not pixel-aligned with {key} {tuple(rgb.shape[-2:])}")
+        near, far = self.config.heatmap_range_m[dkey]
+        h, w = like.shape[-2:]
+        return resize_rgb_antialias(depth_heatmap(d, near, far), w, h).to(like.dtype)
 
     # ------------------------------------------------------------------ depth -> tokens
     def depth_tokens(self, batch: dict) -> list[tuple[Tensor, Tensor] | None]:
@@ -374,11 +451,12 @@ class DepthSmolVLAPolicy(SmolVLAPolicy):
 
     @contextlib.contextmanager
     def _depth(self, batch: dict):
-        m = self.model
-        if not self.config.use_depth:
+        m, cfg = self.model, self.config
+        if not (cfg.use_depth or cfg.heatmap):
             yield
             return
-        m._depth_tok, m._layout = self.depth_tokens(batch), None
+        m._depth_tok = self.depth_tokens(batch) if cfg.use_depth else None
+        m._heat = m._layout = None  # prepare_images (inside) sets _heat
         try:
             yield
             if m._layout is None:
@@ -386,8 +464,13 @@ class DepthSmolVLAPolicy(SmolVLAPolicy):
         finally:
             if m._layout is not None and m._probe is not None:
                 lay = m._layout
-                self._uniform = float((lay["n_valid"].float() / (lay["n_valid"] + lay["other"])).mean())
-            m._depth_tok = m._layout = None
+                total = (lay["n_valid"] + lay["other"]).float()
+                if cfg.use_depth:
+                    self._uniform["attn_uniform"] = float((lay["n_valid"] / total).mean())
+                if m._heat:
+                    self._uniform["heat_uniform"] = float((lay["n_heat_tok"] / total).mean())
+                    self._uniform["rgb_uniform"] = float((lay["n_rgb"] / total).mean())
+            m._depth_tok = m._layout = m._heat = None
 
     def forward(self, batch, noise=None, time=None, reduction: str = "mean"):
         with self._depth(batch):

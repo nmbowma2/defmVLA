@@ -149,3 +149,32 @@ def token_grid(num_tokens: int) -> int:
     if g * g != num_tokens:
         raise ValueError(f"the VLM gives {num_tokens} tokens per image, which is not a square grid")
     return g
+
+
+# Polynomial fit of the turbo colormap (Google AI, 2019), per channel: c(x) = sum_i k[i] x^i, x in [0, 1].
+_TURBO = ((0.13572138, 4.61539260, -42.66032258, 132.13108234, -152.94239396, 59.28637943),
+          (0.09140261, 2.19418839, 4.84296658, -14.18503333, 4.27729857, 2.82956604),
+          (0.10667330, 12.64194608, -60.58204836, 110.36276771, -89.90310912, 27.34824973))
+
+
+def turbo(x: Tensor) -> Tensor:
+    """(B, 1, H, W) in [0, 1] -> (B, 3, H, W) turbo colours in [0, 1]."""
+    x = x.float().clamp(0.0, 1.0)
+    out = []
+    for k in _TURBO:
+        c = torch.full_like(x, k[-1])
+        for coef in reversed(k[:-1]):
+            c = c * x + coef
+        out.append(c)
+    return torch.cat(out, 1).clamp(0.0, 1.0)
+
+
+def depth_heatmap(depth: Tensor, near: float, far: float) -> Tensor:
+    """(B, 1, H, W) metric depth -> (B, 3, H, W) image in [0, 1] for SigLIP: inverse depth over the fixed [near, far]
+    range of that camera through turbo (near = red, far = blue). Depth outside the range is clamped to the end colour (never
+    masked); 0 / nan / inf (no reading, letterbox padding) is black, like the RGB letterbox."""
+    d = torch.nan_to_num(depth.float(), nan=0.0, posinf=0.0, neginf=0.0)
+    inv = 1.0 / d.clamp(min=near, max=far)
+    t = (inv - 1.0 / far) / (1.0 / near - 1.0 / far)
+    t = 0.05 + 0.95 * t  # turbo's last 5 % at the far end is near-black: keep "far" visibly blue, not "no reading"
+    return torch.where(d > 0, turbo(t), torch.zeros((), device=d.device))

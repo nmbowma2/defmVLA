@@ -4,6 +4,9 @@
 end-of-training depth diagnostics.
 
   python scripts/pipeline_summary.py generalist_dtok pick_place_camo open_drawer
+  python scripts/pipeline_summary.py generalist_heat pick_place_camo ... --base generalist_dtok
+      a variant (MODELS=rgbd) next to the RGB / RGB-D models of an earlier run with the same tasks and seeds:
+      rows rgb, rgbd (the base run) and new_rgbd; paired tests new vs base RGB-D and new vs base RGB
 """
 import json
 import math
@@ -11,6 +14,16 @@ import os
 import sys
 
 MODELS, CONDS = ("rgb", "rgbd"), ("normal", "low_contrast")
+
+
+def arms(exp, base=None):
+    """[(label, exp, model)] rows of the tables, and the [(a, b)] label pairs to test (a vs b, paired by seed)."""
+    if not base:
+        return [(m, exp, m) for m in MODELS], [("rgbd", "rgb")]
+    rows = [(m, base, m) for m in MODELS] + [(f"new_{m}", exp, m) for m in MODELS
+                                              if os.path.exists(f"runs/{exp}_{m}") or os.path.isdir("results") and any(
+                                                  f.startswith(f"closed_{exp}_{m}_") for f in os.listdir("results"))]
+    return rows, [(lab, ref) for lab, _, _ in rows if lab.startswith("new_") for ref in ("rgbd", "rgb")]
 
 
 def wilson(k, n, z=1.96):
@@ -36,111 +49,139 @@ def load_closed(exp, m, task, cond):
     return json.load(open(f)) if os.path.exists(f) else None
 
 
-def closed_loop(exp, tasks):
+def closed_loop(exp, tasks, base=None):
     print("Closed-loop success (one model per row for ALL tasks; identical seeds in every row; 95% Wilson interval)")
-    totals = {m: [0, 0] for m in MODELS}
+    rows, pairs = arms(exp, base)
+    totals = {lab: [0, 0] for lab, _, _ in rows}
+    common = {lab: [0, 0] for lab, _, _ in rows}  # normal cells that every row has (fair total when a variant skips cells)
     for task in tasks:
         for cond in CONDS:
+            got = {lab: load_closed(e, m, task, cond) for lab, e, m in rows}
+            if base and not any(got[lab] for lab, _, _ in rows if lab.startswith("new_")):
+                continue  # a cell the variant was not evaluated on
             print(f"\n{task} / {cond}{'  (zero-shot)' if cond == 'low_contrast' else ''}")
             eps = {}
-            for m in MODELS:
-                r = load_closed(exp, m, task, cond)
+            for lab, _, _ in rows:
+                r = got[lab]
                 if not r:
-                    print(f"  {m:5s} missing")
+                    print(f"  {lab:8s} missing")
                     continue
                 s = r["summary"]
                 lo, hi = wilson(s["successes"], s["episodes"])
-                print(f"  {m:5s} {s['successes']:>3d}/{s['episodes']:<3d} {s['success_rate']:.2f} [{lo:.2f}, {hi:.2f}]  "
+                print(f"  {lab:8s} {s['successes']:>3d}/{s['episodes']:<3d} {s['success_rate']:.2f} [{lo:.2f}, {hi:.2f}]  "
                       f"by arm {s['by_arm']}  step {s.get('step')}")
-                eps[m] = r["episodes"]
+                eps[lab] = r["episodes"]
                 if cond == "normal":
-                    totals[m][0] += s["successes"]
-                    totals[m][1] += s["episodes"]
-            if len(eps) == 2:
-                ok = {m: {e["seed"]: bool(e["success"]) for e in eps[m]} for m in MODELS}
-                x, y, p = mcnemar(ok["rgbd"], ok["rgb"])
-                line = f"  paired: only RGB-D {x}, only RGB {y}, p = {p:.3f}"
+                    totals[lab][0] += s["successes"]
+                    totals[lab][1] += s["episodes"]
+            if cond == "normal" and len(eps) == len(rows):
+                for lab in eps:
+                    common[lab][0] += sum(bool(e["success"]) for e in eps[lab])
+                    common[lab][1] += len(eps[lab])
+            for a, b in pairs:
+                if a not in eps or b not in eps:
+                    continue
+                ok = {k: {e["seed"]: bool(e["success"]) for e in eps[k]} for k in (a, b)}
+                x, y, p = mcnemar(ok[a], ok[b])
+                line = f"  paired {a} vs {b}: only {a} {x}, only {b} {y}, p = {p:.3f}"
                 for arm in ("left", "right"):
-                    sub = {m: {e["seed"]: bool(e["success"]) for e in eps[m] if e["arm"] == arm} for m in MODELS}
-                    ax, ay, ap = mcnemar(sub["rgbd"], sub["rgb"])
+                    sub = {k: {e["seed"]: bool(e["success"]) for e in eps[k] if e["arm"] == arm} for k in (a, b)}
+                    ax, ay, ap = mcnemar(sub[a], sub[b])
                     line += f"   | {arm}: {ax} vs {ay}, p = {ap:.3f}"
                 print(line)
     if len(tasks) > 1:
-        print("\nAll tasks, normal: " + "   ".join(f"{m} {k}/{n}" for m, (k, n) in totals.items() if n))
+        print("\nAll tasks, normal: " + "   ".join(f"{k} {s}/{n}" for k, (s, n) in totals.items() if n))
+        if base:
+            print("Normal cells evaluated for every row: " + "   ".join(f"{k} {s}/{n}" for k, (s, n) in common.items() if n))
 
 
-def offline(exp, tasks):
+def offline(exp, tasks, base=None):
     print("\nOffline action error on held-out demos (open loop; RGB-D with depth on / off, same weights: off should be worse)")
-    rep = {}
-    for m in MODELS:
-        f = f"results/{exp}_offline_tasks_{m}.json"
+    rows, _ = arms(exp, base)
+    rep, model_of = {}, {lab: m for lab, _, m in rows}
+    for lab, e, m in rows:
+        f = f"results/{e}_offline_tasks_{m}.json"
         if os.path.exists(f):
-            rep[m] = json.load(open(f))["splits"]
+            rep[lab] = json.load(open(f))["splits"]
     if not rep:
         print("  missing")
         return
     for task in tasks:
         for cond in CONDS:
             cells = []
-            for m in MODELS:
-                sp = [s for k, s in rep.get(m, {}).items() if k.startswith(f"{task}/{cond}/")]
+            for lab in rep:
+                sp = [s for k, s in rep[lab].items() if k.startswith(f"{task}/{cond}/")]
                 n = sum(s["chunks"] for s in sp)
                 if not n:
                     continue
                 mean = lambda key: sum(s[key] * s["chunks"] for s in sp) / n  # noqa: E731
-                if m == "rgb":
-                    cells.append(f"RGB {mean('mae_rgb'):.5f}")
+                if "mae_depth" not in sp[0]:
+                    cells.append(f"{lab} {mean('mae_rgb'):.5f}")
                 else:
                     on, off = mean("mae_depth"), mean("mae_no_depth")
-                    cells.append(f"RGB-D on {on:.5f} off {off:.5f} ({100 * (off / on - 1):+.1f} % without depth)")
+                    cells.append(f"{lab} on {on:.5f} off {off:.5f} ({100 * (off / on - 1):+.1f} % without DeFM)")
             print(f"  {task:16s} {cond:13s} " + ("   ".join(cells) if cells else "missing"))
-    offline_by_arm(rep, tasks)
+    offline_by_arm(rep, tasks, model_of)
 
 
-def offline_by_arm(rep, tasks):
+def offline_by_arm(rep, tasks, model_of):
     """Working arm's own joint error (rad, mean of its 7 joints) and gripper error, left vs right, normal condition."""
     if not any("working_arm" in s for r in rep.values() for s in r.values()):
         return                                                    # report from before eval_offline split by arm
     print("\nOffline error of the WORKING arm, normal condition (joints: rad, mean of 7; right / left > 1 = right learned worse)")
     for task in tasks:
         cells = []
-        for m in MODELS:
-            key = "mae_rgb" if m == "rgb" else "mae_depth"
+        for m in rep:
+            key = "mae_rgb" if model_of[m] == "rgb" else "mae_depth"
             got = {}
             for arm in ("left", "right"):
-                sp = [s["working_arm"][arm] for k, s in rep.get(m, {}).items()
+                sp = [s["working_arm"][arm] for k, s in rep[m].items()
                       if k.startswith(f"{task}/normal/") and arm in s.get("working_arm", {})]
                 n = sum(s["chunks"] for s in sp)
                 if n:
                     got[arm] = tuple(sum(s[f"{key}_{p}"] * s["chunks"] for s in sp) / n for p in ("joints", "grip"))
             if len(got) == 2:
                 (lj, lg), (rj, rg) = got["left"], got["right"]
-                cells.append(f"{m.upper():5s} joints L {lj:.5f} R {rj:.5f} (x{rj / lj:.2f})  grip L {lg:.4f} R {rg:.4f}")
+                cells.append(f"{m:8s} joints L {lj:.5f} R {rj:.5f} (x{rj / lj:.2f})  grip L {lg:.4f} R {rg:.4f}")
         print(f"  {task:16s} " + ("   ".join(cells) if cells else "missing"))
 
 
-def training(exp):
-    f = f"runs/{exp}_rgbd/train_log.jsonl"
-    if os.path.exists(f):
+def training(exp, base=None):
+    rows, _ = arms(exp, base)
+    for lab, e, m in rows:
+        f = f"runs/{e}_{m}/train_log.jsonl"
+        if m != "rgbd" or not os.path.exists(f):
+            continue
         recs = [x for x in (json.loads(line) for line in open(f) if line.strip()) if "val_loss" in x]
         if recs:
             r = recs[-1]
-            print(f"\nend of training (step {r.get('step')}): val loss {r['val_loss']}  without depth {r.get('val_loss_no_depth')}  "
-                  f"attention on depth tokens: action {r.get('attn_action')}  rgb {r.get('attn_rgb')}  language {r.get('attn_language')}  "
+            print(f"\n{lab} end of training (step {r.get('step')}): val loss {r['val_loss']}  without DeFM {r.get('val_loss_no_depth')}  "
+                  f"attention on DeFM tokens: action {r.get('attn_action')}  rgb {r.get('attn_rgb')}  language {r.get('attn_language')}  "
                   f"(uniform would be {r.get('attn_uniform')})")
-    for m in MODELS:
-        f = f"runs/{exp}_{m}/selected_checkpoint.txt"
+            if "val_loss_no_heatmap" in r:
+                print(f"  heatmap: val loss without it {r['val_loss_no_heatmap']}  attention on heatmap tokens: action "
+                      f"{r.get('heat_action')}  rgb {r.get('heat_rgb')}  language {r.get('heat_language')}  (uniform would be "
+                      f"{r.get('heat_uniform')})  heatmap rows on RGB {r.get('heat_reads_rgb')} (uniform {r.get('rgb_uniform')})")
+    for lab, e, m in rows:
+        f = f"runs/{e}_{m}/selected_checkpoint.txt"
         if os.path.exists(f):
-            print(f"evaluated checkpoint {m}: {open(f).read().strip()}")
+            print(f"evaluated checkpoint {lab}: {open(f).read().strip()}")
 
 
 def main():
-    if len(sys.argv) < 3:
+    args, base = sys.argv[1:], None
+    if "--base" in args:
+        i = args.index("--base")
+        base = args[i + 1] if i + 1 < len(args) else None
+        args = args[:i] + args[i + 2:]
+        if not base:
+            raise SystemExit("--base needs an EXP")
+    if len(args) < 2:
         raise SystemExit(__doc__)
-    exp, tasks = sys.argv[1], sys.argv[2:]
-    closed_loop(exp, tasks)
-    offline(exp, tasks)
-    training(exp)
+    exp, tasks = args[0], args[1:]
+    closed_loop(exp, tasks, base)
+    offline(exp, tasks, base)
+    training(exp, base)
 
 
 if __name__ == "__main__":

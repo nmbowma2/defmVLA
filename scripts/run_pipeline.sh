@@ -28,6 +28,13 @@
 #   TRAIN_EXTRA [see below] train.py overrides, the same for the RGB and the RGB-D model
 #     (TRAIN_EXTRA="" = the plain configs/train_*.yaml recipe)
 #   EVAL_EPS [40] closed-loop episodes per (model, task, condition); PORT [6040];  DRY_RUN=1 prints the plan only.
+#   Testing ONE variant against an earlier run (its recordings and baselines are reused, nothing of it is redone):
+#   MODELS [rgb rgbd] the models to train and evaluate; RGB_EXTRA / RGBD_EXTRA [empty] train.py overrides for that model only;
+#   EVAL_CELLS [every task x normal low_contrast] closed-loop cells as task:condition, in this order;
+#   BASE_EXP [none] an earlier EXP (same SCENARIOS, recipe and seeds) that the summary compares against, paired by seed.
+#   e.g. the heatmap stream on top of the generalist RGB-D model:
+#     EXP=generalist_heat MODELS=rgbd RGBD_EXTRA="model.heatmap=true" BASE_EXP=generalist_dtok \
+#     EVAL_CELLS="pick_place_camo:low_contrast pick_place_wall:low_contrast ..." SCENARIOS=... GPU=... bash scripts/run_pipeline.sh
 # Seeds: train 0.. (worker w: +100000*w), validation 1,000,000.. (low-contrast validation uses the SAME layouts),
 # closed-loop eval 2,000,000.. (identical for every model and condition, so the comparisons are paired).
 # Arms, left / right split equally everywhere (sim/arms.py): a seed's parity fixes its arm (even = left), so the EVAL_EPS
@@ -53,6 +60,17 @@ case "$RIG" in
   *) echo "RIG=full|square"; exit 2 ;;
 esac                                    # tag of the trained models: runs/${EXP}_{rgb,rgbd}, results/closed_${EXP}_*
 export CK_RULE=${CK_RULE:-last}
+export MODELS=${MODELS:-rgb rgbd} RGB_EXTRA=${RGB_EXTRA:-} RGBD_EXTRA=${RGBD_EXTRA:-}
+read -ra MODEL_LIST <<< "$MODELS"
+for m in "${MODEL_LIST[@]}"; do case "$m" in rgb|rgbd) ;; *) echo "MODELS: rgb | rgbd, got '$m'"; exit 2 ;; esac; done
+BASE_EXP=${BASE_EXP:-}
+if [ -n "${EVAL_CELLS:-}" ]; then read -ra CELLS <<< "$EVAL_CELLS"
+else CELLS=(); for t in "${TASKS[@]}"; do CELLS+=("$t:normal" "$t:low_contrast"); done; fi
+for c in "${CELLS[@]}"; do
+  t=${c%%:*}; cond=${c#*:}
+  [[ " ${TASKS[*]} " == *" $t "* ]] || { echo "EVAL_CELLS: task '$t' of '$c' is not in SCENARIOS (${TASKS[*]})"; exit 2; }
+  case "$cond" in normal|low_contrast) ;; *) echo "EVAL_CELLS: condition of '$c' must be normal | low_contrast"; exit 2 ;; esac
+done
 # entry-VLA's recipe (whole action expert, 16-step chunks, 8 executed, arm prompt) + backbone adaptation: the connector
 # (image projector) trains fully, rank-16 LoRA on the attention of all 16 VLM layers (depth tokens join before the first one), both at half the lr
 TRAIN_EXTRA=${TRAIN_EXTRA-train.mode=expert model.horizon=16 model.n_action_steps=8 data.arm_prompt=true model.vlm_lora_r=16 model.vlm_lora_layers=16 model.vlm_lora_dropout=0.05 train.train_connector=true train.vlm_lr_mult=0.5 train.val_every=1000 train.val_batches=64}
@@ -119,7 +137,8 @@ closed_loop() { # closed_loop MODEL : serve it once, roll it out on every task u
   # Isaac exits 0 even when it crashes at start-up (seen: "ReferenceTime annotator not registered" while creating the
   # cameras, intermittent), so success = the result JSON exists. Up to 4 attempts per (task, condition); the episodes
   # are seeded, so a retry reproduces exactly what the first attempt would have done.
-  for t in "${TASKS[@]}"; do for cond in normal low_contrast; do
+  for c in "${CELLS[@]}"; do
+    t=${c%%:*}; cond=${c#*:}
     local out="results/closed_${EXP}_${m}_${t}_${cond}.json" try
     [ -s "$out" ] && continue
     for try in 1 2 3 4; do
@@ -129,14 +148,14 @@ closed_loop() { # closed_loop MODEL : serve it once, roll it out on every task u
       echo "attempt $try for $m/$t/$cond produced no result file; retrying"; sleep 10
     done
     [ -s "$out" ] || rc=1
-  done; done
+  done
   kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
   return $rc
 }
 
-summary() { in_env "$TRAIN_ENV" python scripts/pipeline_summary.py "$EXP" "${TASKS[@]}"; }
+summary() { in_env "$TRAIN_ENV" python scripts/pipeline_summary.py "$EXP" "${TASKS[@]}" ${BASE_EXP:+--base "$BASE_EXP"}; }
 
-say "plan: TASKS=${TASKS[*]} EXP=$EXP RIG=$RIG CK_RULE=$CK_RULE extra=[$TRAIN_EXTRA] GPU=$GPU  train=normal only, $((WORKERS * EPS)) episodes per task ($WORKERS workers x $EPS), ${#TASKS[@]} task(s) in ONE model  val=normal $((VAL_WORKERS * VAL_EPS)) + low_contrast $((VAL_WORKERS * LC_VAL_EPS)) per task (diagnostic)  steps=$STEPS (ckpt every $SAVE_EVERY)  closed-loop=$EVAL_EPS episodes x {rgb,rgbd} x {${TASKS[*]}} x {normal,low_contrast}"
+say "plan: TASKS=${TASKS[*]} EXP=$EXP RIG=$RIG CK_RULE=$CK_RULE extra=[$TRAIN_EXTRA] GPU=$GPU  train=normal only, $((WORKERS * EPS)) episodes per task ($WORKERS workers x $EPS), ${#TASKS[@]} task(s) in ONE model  val=normal $((VAL_WORKERS * VAL_EPS)) + low_contrast $((VAL_WORKERS * LC_VAL_EPS)) per task (diagnostic)  steps=$STEPS (ckpt every $SAVE_EVERY)  models=[${MODEL_LIST[*]}] rgb_extra=[$RGB_EXTRA] rgbd_extra=[$RGBD_EXTRA] base=[${BASE_EXP:-none}]  closed-loop=$EVAL_EPS episodes x {${MODEL_LIST[*]}} x {${CELLS[*]}}"
 
 # 1. record every task (always RGB-D). Normal training + validation; a small low-contrast VALIDATION set (never trained on)
 for t in "${TASKS[@]}"; do
@@ -154,10 +173,10 @@ stage "train_$EXP" in_env "$TRAIN_ENV" env CUDA_VISIBLE_DEVICES=$GPU bash script
     "$(all_roots normal_train "$WORKERS")" "$(all_roots normal_val "$VAL_WORKERS")" "$STEPS" "train.save_every=$SAVE_EVERY" $TRAIN_EXTRA
 
 # 2b. offline action error per task, normal and low-contrast validation (depth on / off for RGB-D)
-for m in rgb rgbd; do SOFT=1 stage "offline_tasks_${EXP}_$m" offline_tasks "$m"; done
+for m in "${MODEL_LIST[@]}"; do SOFT=1 stage "offline_tasks_${EXP}_$m" offline_tasks "$m"; done
 
 # 3. closed loop: each model on every task under normal and low_contrast, identical seeds
-for m in rgb rgbd; do stage "closed_${EXP}_$m" closed_loop "$m"; done
+for m in "${MODEL_LIST[@]}"; do stage "closed_${EXP}_$m" closed_loop "$m"; done
 
 say "ALL DONE"
 [ "${DRY_RUN:-0}" = 1 ] || { summary | tee "results/summary_$EXP.txt" results/summary.txt; }

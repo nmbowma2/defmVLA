@@ -33,7 +33,11 @@ DEFAULTS = {
     "model": {"init_from": "lerobot/smolvla_base", "use_depth": True, "horizon": 50, "n_action_steps": 50,
               "defm_variant": "defm_vit_s14", "defm_weights_path": None, "defm_input_size": 448,
               "depth_pool": "unshuffle", "depth_hidden": 1024, "depth_max_m": 0.0, "depth_readers": ["rgb", "language", "action"], "depth_reads": ["rgb", "depth", "language"], "depth_dropout": 0.0,
-              "depth_noise_m": 0.0, "wrist_depth_range": None, "depth_mask_invalid": False, "native_resize": False, "lora_r": 16, "lora_alpha": 32, "lora_dropout": 0.0,
+              "depth_noise_m": 0.0, "wrist_depth_range": None, "depth_mask_invalid": False, "native_resize": False,
+              # normalised-depth heatmap stream through SigLIP (independent of use_depth = the DeFM stream). Range per depth
+              # camera: the first key contained in the camera name, [near, far] metres
+              "heatmap": False, "heatmap_shared_pos": True, "heatmap_ranges": {"wrist": [0.07, 0.5], "front": [0.5, 1.3]},
+              "lora_r": 16, "lora_alpha": 32, "lora_dropout": 0.0,
               "lora_targets": ["q_proj", "k_proj", "v_proj", "o_proj"],
               "vlm_lora_r": 0, "vlm_lora_alpha": 32, "vlm_lora_dropout": 0.0, "vlm_lora_layers": 8,
               "vlm_lora_targets": ["q_proj", "k_proj", "v_proj", "o_proj"]},
@@ -86,12 +90,19 @@ def main(argv=None):
 
     meta = check_roots(D["train_roots"] + D["val_roots"])
     cameras = D["cameras"] or meta["cameras"]
-    depth_cameras = (D["depth_cameras"] if D["depth_cameras"] is not None else meta["depth_cameras"]) if M["use_depth"] else []
+    uses_depth = M["use_depth"] or M["heatmap"]
+    depth_cameras = (D["depth_cameras"] if D["depth_cameras"] is not None else meta["depth_cameras"]) if uses_depth else []
     if not set(cameras) <= set(meta["cameras"]) or not set(depth_cameras) <= set(meta["depth_cameras"]) & set(cameras):
         raise SystemExit(f"cameras {cameras} / depth cameras {depth_cameras} not available in the data "
                          f"({meta['cameras']} / {meta['depth_cameras']}); depth cameras must also be RGB cameras")
-    if M["use_depth"] and not depth_cameras:
-        raise SystemExit("model.use_depth is true but there is no depth camera")
+    if uses_depth and not depth_cameras:
+        raise SystemExit("model.use_depth / model.heatmap is true but there is no depth camera")
+    heatmap_range = {}
+    for c in depth_cameras if M["heatmap"] else []:
+        r = next((v for k, v in M["heatmap_ranges"].items() if k in c), None)
+        if r is None:
+            raise SystemExit(f"model.heatmap_ranges has no key matching depth camera {c!r}: {M['heatmap_ranges']}")
+        heatmap_range[DEPTH_KEY.format(c)] = [float(v) for v in r]
     train_eps = load_low_dim(D["train_roots"], D["arm_prompt"])
     val_eps = load_low_dim(D["val_roots"], D["arm_prompt"]) if D["val_roots"] else []
     stats = fit_stats(train_eps)
@@ -135,7 +146,8 @@ def main(argv=None):
         defm_variant=M["defm_variant"], defm_weights_path=M["defm_weights_path"],
         defm_input_size=M["defm_input_size"], depth_pool=M["depth_pool"], depth_hidden=M["depth_hidden"],
         depth_max_m=M["depth_max_m"], depth_readers=list(M["depth_readers"]), depth_reads=list(M["depth_reads"]), depth_dropout=M["depth_dropout"], depth_noise_m=M["depth_noise_m"],
-        depth_range_m=depth_range, depth_mask_invalid=M["depth_mask_invalid"], native_resize=M["native_resize"])
+        depth_range_m=depth_range, depth_mask_invalid=M["depth_mask_invalid"], native_resize=M["native_resize"],
+        heatmap=M["heatmap"], heatmap_range_m=heatmap_range, heatmap_shared_pos=M["heatmap_shared_pos"])
     counts = policy.configure_trainable(T["mode"], T["train_heads"], T["train_connector"])
     print(json.dumps({"parameters": counts}), flush=True)
     pre, post = make_processors(policy.config, stats)
@@ -144,7 +156,7 @@ def main(argv=None):
                 "state_dim": meta["state_dim"], "action_dim": meta["action_dim"], "fps": meta["fps"],
                 "horizon": M["horizon"], "n_action_steps": M["n_action_steps"], "use_depth": M["use_depth"],
                 "depth": "planar z-depth in metres, pixel-aligned with the RGB of the same camera, 0 = invalid",
-                "depth_max_m": M["depth_max_m"], "depth_tokens": True, "depth_readers": list(M["depth_readers"]), "depth_reads": list(M["depth_reads"]), "depth_range_m": depth_range, "native_resize": M["native_resize"], "defm_variant": M["defm_variant"], "init_from": M["init_from"],
+                "depth_max_m": M["depth_max_m"], "depth_tokens": True, "depth_readers": list(M["depth_readers"]), "depth_reads": list(M["depth_reads"]), "depth_range_m": depth_range, "native_resize": M["native_resize"], "heatmap": M["heatmap"], "heatmap_range_m": heatmap_range, "heatmap_shared_pos": M["heatmap_shared_pos"], "defm_variant": M["defm_variant"], "init_from": M["init_from"],
                 "arm_prompt": D["arm_prompt"], "train_roots": D["train_roots"], "train_mode": T["mode"], "lora_r": policy.config.lora_r,
                 "vlm_lora_r": policy.config.vlm_lora_r, "vlm_lora_layers": policy.config.vlm_lora_layers, "train_connector": T["train_connector"]}
 
@@ -242,6 +254,12 @@ def main(argv=None):
                     policy.config.use_depth = False
                     rec["val_loss_no_depth"] = round(validate(), 5)
                     policy.config.use_depth = True
+                if M["heatmap"]:  # the same without the heatmap images (DeFM as trained)
+                    val_gen.manual_seed(1234)
+                    policy.config.heatmap = False
+                    rec["val_loss_no_heatmap"] = round(validate(), 5)
+                    policy.config.heatmap = True
+                if uses_depth:
                     val_gen.manual_seed(1234)
                     rec.update(attention_share())
             logf.write(json.dumps(rec) + "\n")
